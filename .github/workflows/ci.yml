@@ -9,6 +9,7 @@ on:
 
 jobs:
   build-and-test:
+    name: Maven Build & Tests
     runs-on: ubuntu-latest
 
     steps:
@@ -16,11 +17,14 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up JDK 27
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
-          distribution: oracle
+          distribution: oracle-openjdk
           java-version: '27-ea'
           cache: maven
 
-      - name: Build and test
-        run: mvn -B verify
+      - name: Verify Java version
+        run: java -version
+
+      - name: Build and run tests
+        run: mvn -B clean verify
