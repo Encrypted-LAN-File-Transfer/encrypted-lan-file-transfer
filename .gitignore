@@ -40,3 +40,12 @@ build/
 
 
 .idea/
+
+### Données locales et secrets ###
+*.db
+*.db-wal
+*.db-shm
+*.key
+*.p12
+*.pub
+config.properties
