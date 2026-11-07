@@ -1,4 +1,4 @@
-package com.lanshare;
+package com.encryptedlan.ui;
 
 import javafx.animation.Animation;
 import javafx.animation.FadeTransition;
