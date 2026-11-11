@@ -48,4 +48,6 @@ build/
 *.key
 *.p12
 *.pub
+*.sqlite
+*.sqlite3
 config.properties
