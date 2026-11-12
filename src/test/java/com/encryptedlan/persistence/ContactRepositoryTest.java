@@ -28,28 +28,26 @@ class ContactRepositoryTest {
     @BeforeEach
     void setUp() throws Exception {
         Database database = new Database(
-            tempDir.resolve("contacts.db")
-        );
+                tempDir.resolve("contacts.db"));
 
         database.initialize();
         repository = new ContactRepository(database);
 
         publicKey = new KeyPairManager()
-            .generate()
-            .getPublic();
+                .generate()
+                .getPublic();
 
         fingerprint = Fingerprint.of(publicKey);
     }
 
     private Contact createContact() {
         return new Contact(
-            0,
-            "Alice",
-            publicKey,
-            fingerprint,
-            "192.168.1.10",
-            8080
-        );
+                0,
+                "Alice",
+                publicKey,
+                fingerprint,
+                "192.168.1.10",
+                8080);
     }
 
     @Test
@@ -65,16 +63,14 @@ class ContactRepositoryTest {
     void shouldFindContactById() throws Exception {
         Contact saved = repository.save(createContact());
 
-        Optional<Contact> found =
-            repository.findById(saved.id());
+        Optional<Contact> found = repository.findById(saved.id());
 
         assertTrue(found.isPresent());
         assertEquals("Alice", found.get().alias());
         assertEquals("192.168.1.10", found.get().host());
         assertArrayEquals(
-            publicKey.getEncoded(),
-            found.get().publicKey().getEncoded()
-        );
+                publicKey.getEncoded(),
+                found.get().publicKey().getEncoded());
     }
 
     @Test
@@ -82,17 +78,16 @@ class ContactRepositoryTest {
         repository.save(createContact());
 
         PublicKey secondKey = new KeyPairManager()
-            .generate()
-            .getPublic();
+                .generate()
+                .getPublic();
 
         repository.save(new Contact(
-            0,
-            "Bob",
-            secondKey,
-            Fingerprint.of(secondKey),
-            "192.168.1.11",
-            9090
-        ));
+                0,
+                "Bob",
+                secondKey,
+                Fingerprint.of(secondKey),
+                "192.168.1.11",
+                9090));
 
         List<Contact> contacts = repository.findAll();
 
@@ -106,19 +101,18 @@ class ContactRepositoryTest {
         Contact saved = repository.save(createContact());
 
         Contact updated = new Contact(
-            saved.id(),
-            "Alice Updated",
-            saved.publicKey(),
-            saved.fingerprint(),
-            "192.168.1.20",
-            9000
-        );
+                saved.id(),
+                "Alice Updated",
+                saved.publicKey(),
+                saved.fingerprint(),
+                "192.168.1.20",
+                9000);
 
         assertTrue(repository.update(updated));
 
         Contact found = repository
-            .findById(saved.id())
-            .orElseThrow();
+                .findById(saved.id())
+                .orElseThrow();
 
         assertEquals("Alice Updated", found.alias());
         assertEquals("192.168.1.20", found.host());
@@ -126,9 +120,8 @@ class ContactRepositoryTest {
 
         assertEquals(saved.fingerprint(), found.fingerprint());
         assertArrayEquals(
-            saved.publicKey().getEncoded(),
-            found.publicKey().getEncoded()
-        );
+                saved.publicKey().getEncoded(),
+                found.publicKey().getEncoded());
     }
 
     @Test
@@ -149,4 +142,42 @@ class ContactRepositoryTest {
     void shouldReturnFalseWhenDeletingUnknownId() throws Exception {
         assertFalse(repository.deleteById(99999));
     }
+
+    @Test
+    void shouldFindContactByFingerprint() throws Exception {
+        Contact saved = repository.save(createContact());
+
+        Optional<Contact> found = repository.findByFingerprint(fingerprint);
+
+        assertTrue(found.isPresent());
+        assertEquals(saved.id(), found.get().id());
+        assertEquals("Alice", found.get().alias());
+    }
+
+    @Test
+    void shouldReturnEmptyForUnknownFingerprint() throws Exception {
+        Optional<Contact> found = repository.findByFingerprint("unknown-fingerprint");
+
+        assertTrue(found.isEmpty());
+    }
+
+    @Test
+    void shouldRejectDuplicateFingerprint() throws Exception {
+        Contact first = repository.save(createContact());
+
+        Contact duplicate = new Contact(
+                0,
+                "Alice Duplicate",
+                first.publicKey(),
+                first.fingerprint(),
+                "192.168.1.50",
+                9090);
+
+        assertThrows(
+                java.sql.SQLException.class,
+                () -> repository.save(duplicate));
+
+        assertEquals(1, repository.findAll().size());
+    }
+
 }
