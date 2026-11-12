@@ -73,6 +73,28 @@ public class ContactRepository {
         }
     }
 
+public Optional<Contact> findByFingerprint(String fingerprint)
+        throws SQLException {
+
+    String sql = """
+        SELECT *
+        FROM contacts
+        WHERE fingerprint = ?
+        """;
+
+    try (Connection conn = database.getConnection();
+         PreparedStatement stmt = conn.prepareStatement(sql)) {
+
+        stmt.setString(1, fingerprint);
+
+        try (ResultSet rs = stmt.executeQuery()) {
+            return rs.next()
+                ? Optional.of(mapContact(rs))
+                : Optional.empty();
+        }
+    }
+}
+
     public List<Contact> findAll() throws SQLException {
         String sql = "SELECT * FROM contacts ORDER BY id";
 
