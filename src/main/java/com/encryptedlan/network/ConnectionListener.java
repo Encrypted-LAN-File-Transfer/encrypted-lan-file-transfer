@@ -85,6 +85,11 @@ public class ConnectionListener {
                 closeServerSocket();
                 break;
 
+            } catch (NetworkException e) {
+
+                System.err.println("Could not initialize incoming peer connection:");
+                e.printStackTrace();
+
             } catch (RuntimeException e) {
 
                 System.err.println("Error while handling an incoming connection:");
