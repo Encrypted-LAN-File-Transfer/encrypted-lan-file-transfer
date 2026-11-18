@@ -39,7 +39,8 @@ public interface NetworkService {
     PeerConnection connect(String host, int port) throws NetworkException;
 
     /**
-     * Stops the network service and its incoming connection listener.
+     * Stops accepting new incoming connections.
+     * Existing peer connections remain open.
      */
     void stop();
 }
