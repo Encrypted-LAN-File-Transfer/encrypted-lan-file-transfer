@@ -1,46 +1,42 @@
-
 package com.encryptedlan.network;
 
 import java.util.function.Consumer;
 
 /**
- * Defines the operations provided by the network layer
- * to manage incoming and outgoing peer connections.
- *
- * <p>The interface separates the network service contract
- * from its implementation, allowing the application to use
- * network operations without depending on their internal details.</p>
+ * Defines the operations provided by the network layer to manage
+ * incoming and outgoing peer connections.
  */
 public interface NetworkService {
 
     /**
-     * Starts listening for incoming TCP connections on the specified port.
+     * Starts listening for incoming TCP connections.
      *
-     * <p>When a peer connects, the accepted connection is passed
-     * to the provided callback as a PeerConnection.</p>
-     *
-     * @param port the local port on which to listen
-     * @param onIncoming callback invoked when a peer connects
+     * @param port local listening port; 0 asks the operating system to choose one
+     * @param onIncoming callback that receives each accepted peer
      * @throws NetworkException if the listener cannot be started
      */
-    void startListening(
-            int port,
-            Consumer<PeerConnection> onIncoming
-    ) throws NetworkException;
+    void startListening(int port, Consumer<PeerConnection> onIncoming)
+            throws NetworkException;
 
     /**
-     * Establishes an outgoing TCP connection to another peer.
+     * Establishes an outgoing connection to another peer.
      *
-     * @param host the IP address or hostname of the remote peer
-     * @param port the port on which the remote peer is listening
+     * @param host remote IP address or hostname
+     * @param port remote listening port
      * @return the established peer connection
-     * @throws NetworkException if the connection cannot be established
+     * @throws NetworkException if the connection cannot be established or the limit is full
      */
     PeerConnection connect(String host, int port) throws NetworkException;
 
     /**
-     * Stops accepting new incoming connections.
-     * Existing peer connections remain open.
+     * Returns the actual local port used by the active listener.
+     *
+     * @throws IllegalStateException if the service is not currently listening
+     */
+    int getListeningPort();
+
+    /**
+     * Stops accepting new incoming connections. Existing peer connections remain open.
      */
     void stop();
 }

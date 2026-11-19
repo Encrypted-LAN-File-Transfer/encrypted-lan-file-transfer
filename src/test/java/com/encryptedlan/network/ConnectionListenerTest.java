@@ -1,8 +1,6 @@
-
 package com.encryptedlan.network;
 
-import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.*;
 
 import java.io.IOException;
 import java.net.Socket;
@@ -15,118 +13,121 @@ import org.junit.jupiter.api.Test;
 
 class ConnectionListenerTest {
 
-    private static final int TIMEOUT_SECONDS = 2;
+    private static final int TIMEOUT_SECONDS = 3;
 
     @Test
     void callsCallbackWhenIncomingConnectionIsAccepted() throws Exception {
-
         CountDownLatch received = new CountDownLatch(1);
         AtomicReference<PeerConnection> receivedPeer = new AtomicReference<>();
-
         ConnectionListener listener = new ConnectionListener(0, peer -> {
             receivedPeer.set(peer);
             received.countDown();
         });
 
         listener.start();
-
         try (Socket client = new Socket("localhost", listener.getLocalPort())) {
-
-            assertTrue(
-                    received.await(TIMEOUT_SECONDS, TimeUnit.SECONDS),
-                    "The listener should invoke the callback when a peer connects"
-            );
-
+            assertTrue(received.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+            assertNotNull(receivedPeer.get());
         } finally {
-            closePeer(receivedPeer.get());
+            closePeerQuietly(receivedPeer.get());
+            listener.stop();
+        }
+    }
+
+    @Test
+    void secondIncomingConnectionIsDispatchedWhileFirstCallbackIsBlocked() throws Exception {
+        CountDownLatch firstEntered = new CountDownLatch(1);
+        CountDownLatch releaseFirst = new CountDownLatch(1);
+        CountDownLatch secondEntered = new CountDownLatch(1);
+        AtomicInteger calls = new AtomicInteger();
+        AtomicReference<PeerConnection> firstPeer = new AtomicReference<>();
+        AtomicReference<PeerConnection> secondPeer = new AtomicReference<>();
+
+        ConnectionListener listener = new ConnectionListener(0, peer -> {
+            if (calls.incrementAndGet() == 1) {
+                firstPeer.set(peer);
+                firstEntered.countDown();
+                try {
+                    releaseFirst.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            } else {
+                secondPeer.set(peer);
+                secondEntered.countDown();
+            }
+        });
+
+        listener.start();
+        try (Socket first = new Socket("localhost", listener.getLocalPort());
+             Socket second = new Socket("localhost", listener.getLocalPort())) {
+            assertTrue(firstEntered.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+            assertTrue(secondEntered.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+        } finally {
+            releaseFirst.countDown();
+            closePeer(firstPeer.get());
+            closePeer(secondPeer.get());
+            listener.stop();
+        }
+    }
+
+    @Test
+    void callbackFailureClosesPeerButDoesNotStopListener() throws Exception {
+        AtomicInteger calls = new AtomicInteger();
+        CountDownLatch secondCallback = new CountDownLatch(1);
+        ConnectionListener listener = new ConnectionListener(0, peer -> {
+            if (calls.incrementAndGet() == 1) {
+                throw new RuntimeException("Simulated callback failure");
+            }
+            secondCallback.countDown();
+            closePeerQuietly(peer);
+        });
+
+        listener.start();
+        try (Socket first = new Socket("localhost", listener.getLocalPort());
+             Socket second = new Socket("localhost", listener.getLocalPort())) {
+            assertTrue(secondCallback.await(TIMEOUT_SECONDS, TimeUnit.SECONDS));
+        } finally {
             listener.stop();
         }
     }
 
     @Test
     void stopReleasesListeningPort() throws Exception {
-
-        ConnectionListener listener = new ConnectionListener(0, peer -> { });
-
+        ConnectionListener listener = new ConnectionListener(0, peer -> closePeerQuietly(peer));
         listener.start();
-
         int port = listener.getLocalPort();
-
         listener.stop();
 
-        assertThrows(
-                IOException.class,
-                () -> {
-                    try (Socket ignored = new Socket("localhost", port)) {
-                        // The connection should not succeed.
-                    }
-                },
-                "A stopped listener should no longer accept connections"
-        );
-    }
-
-    @Test
-    void failingCallbackDoesNotStopAcceptingConnections() throws Exception {
-
-        AtomicInteger callbackCalls = new AtomicInteger();
-        CountDownLatch secondCallback = new CountDownLatch(1);
-
-        ConnectionListener listener = new ConnectionListener(0, peer -> {
-
-            int callNumber = callbackCalls.incrementAndGet();
-
-            if (callNumber == 1) {
-                throw new RuntimeException("Simulated callback failure");
+        assertThrows(IOException.class, () -> {
+            try (Socket ignored = new Socket("localhost", port)) {
+                // Connection must fail.
             }
-
-            secondCallback.countDown();
         });
-
-        listener.start();
-
-        try {
-            try (Socket firstClient =
-                         new Socket("localhost", listener.getLocalPort())) {
-                // First callback intentionally fails.
-            }
-
-            try (Socket secondClient =
-                         new Socket("localhost", listener.getLocalPort())) {
-                assertTrue(
-                        secondCallback.await(TIMEOUT_SECONDS, TimeUnit.SECONDS),
-                        "The listener should continue accepting connections after a callback failure"
-                );
-            }
-
-        } finally {
-            listener.stop();
-        }
     }
 
     @Test
-    void rejectsStartingAnAlreadyRunningListener() throws Exception {
-
-        ConnectionListener listener = new ConnectionListener(0, peer -> { });
-
+    void rejectsStartingAlreadyRunningListener() throws Exception {
+        ConnectionListener listener = new ConnectionListener(0, peer -> closePeerQuietly(peer));
         listener.start();
-
         try {
-            assertThrows(
-                    IllegalStateException.class,
-                    listener::start,
-                    "Starting an already running listener should be rejected"
-            );
-
+            assertThrows(IllegalStateException.class, listener::start);
         } finally {
             listener.stop();
         }
     }
 
-    /**
-     * Closes a peer connection if it was successfully created.
-     */
-    private void closePeer(PeerConnection peer) throws NetworkException {
+    private static void closePeerQuietly(PeerConnection peer) {
+        if (peer != null) {
+            try {
+                peer.close();
+            } catch (NetworkException e) {
+                throw new RuntimeException(e);
+            }
+        }
+    }
 
+    private static void closePeer(PeerConnection peer) throws NetworkException {
         if (peer != null) {
             peer.close();
         }

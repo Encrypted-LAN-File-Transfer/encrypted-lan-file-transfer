@@ -1,149 +1,277 @@
-
 package com.encryptedlan.network;
 
 import java.io.IOException;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 /**
- * Listens for incoming TCP connections and hands accepted peers
- * to the component responsible for handling them.
- *
- * Runs the accept loop on a dedicated thread so that blocking
- * accept operations do not block the application thread.
+ * Accepts incoming TCP connections and dispatches initialized peers
+ * to the application callback without running that callback on the
+ * blocking accept thread.
  */
 public class ConnectionListener {
 
+    private static final int SOCKET_READ_TIMEOUT_MS = 30_000;
+    private static final int CALLBACK_SHUTDOWN_WAIT_MS = 1_000;
+    private static final int ACCEPT_THREAD_JOIN_MS = 1_000;
+
     private final int port;
     private final Consumer<PeerConnection> onIncoming;
+    private final ConnectionLimiter connectionLimiter;
 
-    private ServerSocket serverSocket;
-    private Thread acceptThread;
+    private volatile ServerSocket serverSocket;
+    private volatile Thread acceptThread;
+    private volatile ExecutorService callbackExecutor;
     private volatile boolean running;
 
     /**
-     * Creates a listener configured to listen on the specified port.
-     *
-     * @param port       the local port to listen on (0 selects an available port)
-     * @param onIncoming callback invoked when a peer connects
+     * Convenience constructor for standalone listener use.
+     * NetworkServiceImpl should use the constructor that receives its
+     * shared limiter so incoming and outgoing connections share one limit.
      */
     public ConnectionListener(int port, Consumer<PeerConnection> onIncoming) {
+        this(port, onIncoming, new ConnectionLimiter());
+    }
+
+    public ConnectionListener(
+            int port,
+            Consumer<PeerConnection> onIncoming,
+            ConnectionLimiter connectionLimiter
+    ) {
+        if (port < 0 || port > 65535) {
+            throw new IllegalArgumentException("Port must be between 0 and 65535");
+        }
+        if (onIncoming == null) {
+            throw new IllegalArgumentException("onIncoming callback cannot be null");
+        }
+        if (connectionLimiter == null) {
+            throw new IllegalArgumentException("connectionLimiter cannot be null");
+        }
+
         this.port = port;
         this.onIncoming = onIncoming;
+        this.connectionLimiter = connectionLimiter;
     }
 
     /**
-     * Creates the server socket and starts the listener thread.
-     *
-     * @throws NetworkException if the server socket cannot be created
+     * Opens the server socket and starts a daemon accept thread.
      */
     public synchronized void start() throws NetworkException {
-
         if (running) {
             throw new IllegalStateException("Listener is already running");
         }
 
         try {
-            this.serverSocket = new ServerSocket(port);
+            serverSocket = new ServerSocket(port);
         } catch (IOException e) {
-            throw new NetworkException(
-                    "Could not start listening on port " + port, e
-            );
+            throw new NetworkException("Could not start listening on port " + port, e);
         }
 
-        running = true;
+        callbackExecutor = Executors.newFixedThreadPool(
+                connectionLimiter.getMaxConnections(),
+                new DaemonThreadFactory("IncomingPeerHandler")
+        );
 
+        running = true;
         acceptThread = new Thread(this::acceptLoop, "ConnectionListener");
+        acceptThread.setDaemon(true);
         acceptThread.start();
     }
 
-    /**
-     * Continuously waits for incoming TCP connections.
-     * Each accepted socket is wrapped in a PeerConnection
-     * and passed to the incoming connection callback.
-     */
     private void acceptLoop() {
-
-        while (running) {
-            try {
-                Socket socket = serverSocket.accept();
-
-                PeerConnection peer = new PeerConnection(socket);
-                onIncoming.accept(peer);
-
-            } catch (IOException e) {
-
-                if (!running) {
+        try {
+            while (running) {
+                try {
+                    Socket socket = serverSocket.accept();
+                    prepareIncomingSocket(socket);
+                } catch (IOException e) {
+                    if (running) {
+                        System.err.println("Unexpected error while accepting connections: " + e.getMessage());
+                    }
                     break;
                 }
+            }
+        } finally {
+            running = false;
+            ExecutorService executor = callbackExecutor;
+            if (executor != null) {
+                executor.shutdown();
+            }
+        }
+    }
 
-                System.err.println("Unexpected error while accepting connections:");
-                e.printStackTrace();
+    private void prepareIncomingSocket(Socket socket) {
+        ConnectionLimiter.Reservation reservation = connectionLimiter.tryReserve();
 
-                running = false;
-                closeServerSocket();
-                break;
+        if (reservation == null) {
+            closeSocket(socket);
+            return;
+        }
 
-            } catch (NetworkException e) {
+        PeerConnection peer = null;
 
-                System.err.println("Could not initialize incoming peer connection:");
-                e.printStackTrace();
+        try {
+            socket.setSoTimeout(SOCKET_READ_TIMEOUT_MS);
+            socket.setTcpNoDelay(true);
 
-            } catch (RuntimeException e) {
+            // The reservation is released by PeerConnection's close callback.
+            peer = new PeerConnection(socket, reservation::release);
 
-                System.err.println("Error while handling an incoming connection:");
-                e.printStackTrace();
+            IncomingTask task = new IncomingTask(peer);
+            callbackExecutor.execute(task);
+
+        } catch (IOException | NetworkException e) {
+            reservation.release();
+            closeSocket(socket);
+            System.err.println("Could not initialize incoming peer connection: " + e.getMessage());
+
+        } catch (RejectedExecutionException e) {
+            // The executor is shutting down. The peer was not handed to the callback.
+            if (peer != null) {
+                closePeer(peer);
+            } else {
+                reservation.release();
+                closeSocket(socket);
             }
         }
     }
 
     /**
-     * Stops the listener, closes the server socket and waits
-     * for the accept thread to terminate.
+     * Stops accepting new peers. It deliberately does not close established peers.
+     * Callback shutdown is bounded so a slow application callback cannot hang stop().
      */
     public void stop() {
-
         running = false;
         closeServerSocket();
 
-        if (acceptThread != null && acceptThread != Thread.currentThread()) {
+        Thread thread = acceptThread;
+        if (thread != null && thread != Thread.currentThread()) {
             try {
-                acceptThread.join();
+                thread.join(ACCEPT_THREAD_JOIN_MS);
             } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        ExecutorService executor = callbackExecutor;
+        if (executor != null) {
+            executor.shutdown();
+            try {
+                if (!executor.awaitTermination(CALLBACK_SHUTDOWN_WAIT_MS, TimeUnit.MILLISECONDS)) {
+                    List<Runnable> pending = executor.shutdownNow();
+                    for (Runnable task : pending) {
+                        if (task instanceof IncomingTask) {
+                            ((IncomingTask) task).closeIfNotStarted();
+                        }
+                    }
+                }
+            } catch (InterruptedException e) {
+                List<Runnable> pending = executor.shutdownNow();
+                for (Runnable task : pending) {
+                    if (task instanceof IncomingTask) {
+                        ((IncomingTask) task).closeIfNotStarted();
+                    }
+                }
                 Thread.currentThread().interrupt();
             }
         }
     }
 
-    /**
-     * Closes the server socket if it is still open.
-     * Closing it unblocks a thread waiting inside accept().
-     */
     private void closeServerSocket() {
-
-        if (serverSocket != null && !serverSocket.isClosed()) {
+        ServerSocket current = serverSocket;
+        if (current != null && !current.isClosed()) {
             try {
-                serverSocket.close();
+                current.close();
             } catch (IOException e) {
-                System.err.println("Error while closing server socket:");
-                e.printStackTrace();
+                System.err.println("Error while closing server socket: " + e.getMessage());
             }
         }
     }
 
+    private static void closeSocket(Socket socket) {
+        try {
+            socket.close();
+        } catch (IOException e) {
+            System.err.println("Error while closing rejected socket: " + e.getMessage());
+        }
+    }
+
+    private static void closePeer(PeerConnection peer) {
+        try {
+            peer.close();
+        } catch (NetworkException e) {
+            System.err.println("Error while closing peer connection: " + e.getMessage());
+        }
+    }
+
+    public boolean isRunning() {
+        return running;
+    }
+
     /**
-     * Returns the actual port assigned to the server socket.
-     *
-     * @return the local listening port
-     * @throws IllegalStateException if the listener has not been started
+     * Returns the actual local port, including the OS-assigned port when
+     * the listener was started with port 0.
      */
     public int getLocalPort() {
+        ServerSocket current = serverSocket;
+        if (current == null || current.isClosed()) {
+            throw new IllegalStateException("Listener is not currently listening");
+        }
+        return current.getLocalPort();
+    }
 
-        if (serverSocket == null) {
-            throw new IllegalStateException("Listener has not been started");
+    private final class IncomingTask implements Runnable {
+        // 0 = pending, 1 = running, 2 = cancelled before start
+        private final AtomicInteger state = new AtomicInteger(0);
+        private final PeerConnection peer;
+
+        private IncomingTask(PeerConnection peer) {
+            this.peer = peer;
         }
 
-        return serverSocket.getLocalPort();
+        @Override
+        public void run() {
+            if (!state.compareAndSet(0, 1)) {
+                return;
+            }
+
+            try {
+                onIncoming.accept(peer);
+            } catch (RuntimeException e) {
+                // A callback that fails has not successfully taken ownership.
+                closePeer(peer);
+                System.err.println("Incoming connection callback failed: " + e.getMessage());
+            }
+        }
+
+        private void closeIfNotStarted() {
+            if (state.compareAndSet(0, 2)) {
+                closePeer(peer);
+            }
+        }
+    }
+
+    private static final class DaemonThreadFactory implements java.util.concurrent.ThreadFactory {
+        private final String prefix;
+        private final AtomicInteger sequence = new AtomicInteger();
+
+        private DaemonThreadFactory(String prefix) {
+            this.prefix = prefix;
+        }
+
+        @Override
+        public Thread newThread(Runnable task) {
+            Thread thread = new Thread(task, prefix + "-" + sequence.incrementAndGet());
+            thread.setDaemon(true);
+            return thread;
+        }
     }
 }
