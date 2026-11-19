@@ -1,6 +1,16 @@
 
 package com.encryptedlan.contact;
 
+//---
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.security.GeneralSecurityException;
+import java.security.KeyFactory;
+import java.security.spec.X509EncodedKeySpec;
+import java.util.Base64;
+//---
+
 import com.encryptedlan.crypto.CryptoException;
 import com.encryptedlan.crypto.Fingerprint;
 import com.encryptedlan.persistence.ContactRepository;
@@ -155,8 +165,53 @@ public final class ContactServiceImpl implements ContactService {
     public Contact importFromPubFile(
             Path pub, String alias, String host, int port) {
 
-        throw new UnsupportedOperationException(
-                "Import .pub prévu dans le ticket M5-21.");
+        if (pub == null) {
+            throw new ContactException(
+                    "Le fichier de clé publique est obligatoire.");
+        }
+
+        try {
+            // 1. Lire le contenu du fichier
+            List<String> lines = Files.readAllLines(
+                    pub, StandardCharsets.UTF_8);
+
+            // 2. Récupérer les lignes Base64
+            StringBuilder encodedKey = new StringBuilder();
+
+            for (String line : lines) {
+                String trimmed = line.trim();
+
+                if (!trimmed.isEmpty() && !trimmed.startsWith("#")) {
+                    encodedKey.append(trimmed);
+                }
+            }
+
+            if (encodedKey.isEmpty()) {
+                throw new ContactException(
+                        "Le fichier de clé publique est vide.");
+            }
+
+            // 3. Décoder la clé publique
+            byte[] keyBytes = Base64.getDecoder().decode(
+                    encodedKey.toString());
+
+            // 4. Reconstruire la clé RSA
+            KeyFactory keyFactory = KeyFactory.getInstance("RSA");
+
+            PublicKey publicKey = keyFactory.generatePublic(
+                    new X509EncodedKeySpec(keyBytes));
+
+            // 5. Ajouter le contact dans SQLite
+            return add(alias, publicKey, host, port);
+
+        } catch (IOException | GeneralSecurityException
+                | IllegalArgumentException e) {
+
+            throw new ContactException(
+                    "Impossible d'importer la clé publique : "
+                            + e.getMessage(),
+                    e);
+        }
     }
 
     private static void validate(Contact contact) {
@@ -170,10 +225,9 @@ public final class ContactServiceImpl implements ContactService {
 
     private static boolean isDuplicateFingerprint(SQLException e) {
         return e.getErrorCode() == 2067
-            || (e.getErrorCode() == 19
-                && e.getMessage() != null
-                && e.getMessage().contains(
-                    "UNIQUE constraint failed: contacts.fingerprint"
-                ));
+                || (e.getErrorCode() == 19
+                        && e.getMessage() != null
+                        && e.getMessage().contains(
+                                "UNIQUE constraint failed: contacts.fingerprint"));
     }
 }
