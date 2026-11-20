@@ -23,10 +23,10 @@ class IncomingTransferTest {
         try (IncomingTransfer incoming = new IncomingTransfer(transfer, directory)) {
             assertEquals(TransferStatus.IN_PROGRESS, transfer.getStatus());
 
-            incoming.receiveChunk(new byte[] {65});
+            incoming.receiveChunk(0, new byte[] {65});
             assertEquals(1, transfer.getBytesDone());
 
-            incoming.receiveChunk(new byte[] {66, 67});
+            incoming.receiveChunk(1, new byte[] {66, 67});
             receivedFile = incoming.finish();
 
             assertEquals(TransferStatus.COMPLETED, transfer.getStatus());
@@ -42,10 +42,30 @@ class IncomingTransferTest {
         transfer.moveTo(TransferStatus.AWAITING_ACCEPT);
 
         try (IncomingTransfer incoming = new IncomingTransfer(transfer, directory)) {
-            incoming.receiveChunk(new byte[] {65});
+            incoming.receiveChunk(0, new byte[] {65});
         }
 
         assertEquals(TransferStatus.FAILED, transfer.getStatus());
+        try (var files = Files.list(directory)) {
+            assertEquals(0, files.count());
+        }
+    }
+
+    @Test
+    void rejectsDuplicateChunkBeforeWritingIt() throws IOException {
+        Transfer transfer = Transfer.incoming(UUID.randomUUID(), "exemple.txt", 3);
+        transfer.moveTo(TransferStatus.AWAITING_ACCEPT);
+
+        try (IncomingTransfer incoming = new IncomingTransfer(transfer, directory)) {
+            incoming.receiveChunk(0, new byte[] {65});
+
+            assertThrows(IOException.class,
+                    () -> incoming.receiveChunk(0, new byte[] {66}));
+
+            assertEquals(TransferStatus.FAILED, transfer.getStatus());
+            assertEquals(1, transfer.getBytesDone());
+        }
+
         try (var files = Files.list(directory)) {
             assertEquals(0, files.count());
         }
