@@ -1,5 +1,16 @@
 package com.encryptedlan.ui;
 
+import com.encryptedlan.contact.Contact;
+import com.encryptedlan.contact.ContactService;
+import com.encryptedlan.contact.ContactServiceImpl;
+import com.encryptedlan.persistence.ContactRepository;
+import com.encryptedlan.persistence.Database;
+import java.nio.file.Path;
+import java.sql.SQLException;
+import javafx.stage.FileChooser;
+import javafx.scene.control.ListCell;
+import javafx.util.StringConverter;
+// -------
 import javafx.animation.Animation;
 import javafx.animation.FadeTransition;
 import javafx.animation.KeyFrame;
@@ -19,6 +30,7 @@ import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.scene.Node;
 import javafx.scene.Scene;
+import javafx.scene.control.Alert;
 import javafx.scene.control.Button;
 import javafx.scene.control.ComboBox;
 import javafx.scene.control.ContentDisplay;
@@ -49,7 +61,6 @@ import javafx.scene.shape.Circle;
 import javafx.scene.shape.SVGPath;
 import javafx.scene.shape.StrokeLineCap;
 import javafx.scene.shape.StrokeLineJoin;
-import javafx.stage.FileChooser;
 import javafx.stage.Modality;
 import javafx.stage.Stage;
 import javafx.util.Duration;
@@ -64,28 +75,31 @@ import java.util.function.Supplier;
 /**
  * Encrypted LAN File Transfer - JavaFX UI (port of the HTML prototype).
  *
- * Layout:  BorderPane
- *   top    : identity / socket status
- *   left   : fixed-width (220px) navigation sidebar
- *   center : StackPane holding the 4 screens (Send / Transfers / Contacts / History)
- *   bottom : status bar
+ * Layout: BorderPane
+ * top : identity / socket status
+ * left : fixed-width (220px) navigation sidebar
+ * center : StackPane holding the 4 screens (Send / Transfers / Contacts /
+ * History)
+ * bottom : status bar
  *
- * Stretching: TableViews use VBox.vgrow=ALWAYS + a constrained column resize policy
+ * Stretching: TableViews use VBox.vgrow=ALWAYS + a constrained column resize
+ * policy
  * with proportional column widths.
  */
 public class MainApp extends Application {
 
     // ------------------------------------------------------------------ model
-    enum Direction { SEND, RECEIVE }
+    enum Direction {
+        SEND, RECEIVE
+    }
 
-    enum TransferStatus { PENDING, AWAITING_ACCEPT, IN_PROGRESS, COMPLETED, REJECTED, FAILED, CANCELLED }
-
-    record Contact(long id, String alias, String host, int port, String fingerprint) {
-        @Override public String toString() { return alias + " (" + host + ":" + port + ")"; }
+    enum TransferStatus {
+        PENDING, AWAITING_ACCEPT, IN_PROGRESS, COMPLETED, REJECTED, FAILED, CANCELLED
     }
 
     record HistoryRecord(Direction direction, String contactAlias, String fileName,
-                         String fileSize, TransferStatus status, String date) { }
+            String fileSize, TransferStatus status, String date) {
+    }
 
     static class TransferItem {
         final String id;
@@ -99,17 +113,40 @@ public class MainApp extends Application {
         private final ObjectProperty<TransferStatus> status = new SimpleObjectProperty<>(TransferStatus.IN_PROGRESS);
 
         TransferItem(String id, Direction direction, String contactAlias, String contactFp,
-                     String fileName, long fileSize, double bytesDone, double speedMBs) {
-            this.id = id; this.direction = direction; this.contactAlias = contactAlias;
-            this.contactFp = contactFp; this.fileName = fileName; this.fileSize = fileSize;
-            this.speedMBs = speedMBs; this.bytesDone.set(bytesDone);
+                String fileName, long fileSize, double bytesDone, double speedMBs) {
+            this.id = id;
+            this.direction = direction;
+            this.contactAlias = contactAlias;
+            this.contactFp = contactFp;
+            this.fileName = fileName;
+            this.fileSize = fileSize;
+            this.speedMBs = speedMBs;
+            this.bytesDone.set(bytesDone);
         }
-        DoubleProperty bytesDoneProperty() { return bytesDone; }
-        double getBytesDone() { return bytesDone.get(); }
-        void setBytesDone(double v) { bytesDone.set(v); }
-        ObjectProperty<TransferStatus> statusProperty() { return status; }
-        TransferStatus getStatus() { return status.get(); }
-        void setStatus(TransferStatus s) { status.set(s); }
+
+        DoubleProperty bytesDoneProperty() {
+            return bytesDone;
+        }
+
+        double getBytesDone() {
+            return bytesDone.get();
+        }
+
+        void setBytesDone(double v) {
+            bytesDone.set(v);
+        }
+
+        ObjectProperty<TransferStatus> statusProperty() {
+            return status;
+        }
+
+        TransferStatus getStatus() {
+            return status.get();
+        }
+
+        void setStatus(TransferStatus s) {
+            status.set(s);
+        }
     }
 
     // ------------------------------------------------------------- icon paths
@@ -127,23 +164,27 @@ public class MainApp extends Application {
 
     // ------------------------------------------------------------------ state
     private Stage stage;
-    private long nextContactId = 100;
+    // on a maintenent les vrais contacts
+    private final ObservableList<Contact> contacts = FXCollections.observableArrayList();
 
-    private final ObservableList<Contact> contacts = FXCollections.observableArrayList(
-            new Contact(1, "Alice (MacBook)", "192.168.1.104", 8080, "SHA256:9b1a:3f4e:82cd:51aa"),
-            new Contact(2, "Bob (ThinkPad)", "192.168.1.115", 8080, "SHA256:4c2d:7e1f:aa90:334b"),
-            new Contact(3, "Charlie (Workstation)", "192.168.1.142", 8080, "SHA256:1a88:00fe:54cd:e23a"),
-            new Contact(4, "Diana (Linux Server)", "192.168.1.200", 9000, "SHA256:77bc:4390:e1ff:bb12"));
+    private ContactService contactService;
 
-    /** Extractor => list fires change events when a transfer's status changes (drives the badge). */
+    /**
+     * Extractor => list fires change events when a transfer's status changes
+     * (drives the badge).
+     */
     private final ObservableList<TransferItem> transfers = FXCollections.observableArrayList(
-            t -> new Observable[]{t.statusProperty()});
+            t -> new Observable[] { t.statusProperty() });
 
     private final ObservableList<HistoryRecord> history = FXCollections.observableArrayList(
-            new HistoryRecord(Direction.SEND, "Charlie (Workstation)", "project_blueprint.pdf", "18.4 MB", TransferStatus.COMPLETED, "10 mins ago"),
-            new HistoryRecord(Direction.RECEIVE, "Diana (Linux Server)", "kernel_headers.deb", "45.1 MB", TransferStatus.COMPLETED, "1 hour ago"),
-            new HistoryRecord(Direction.RECEIVE, "Unknown Peer (192.168.1.50)", "untrusted_script.sh", "2.1 KB", TransferStatus.REJECTED, "3 hours ago"),
-            new HistoryRecord(Direction.SEND, "Bob (ThinkPad)", "archive_raw.iso", "650 MB", TransferStatus.CANCELLED, "Yesterday"));
+            new HistoryRecord(Direction.SEND, "Charlie (Workstation)", "project_blueprint.pdf", "18.4 MB",
+                    TransferStatus.COMPLETED, "10 mins ago"),
+            new HistoryRecord(Direction.RECEIVE, "Diana (Linux Server)", "kernel_headers.deb", "45.1 MB",
+                    TransferStatus.COMPLETED, "1 hour ago"),
+            new HistoryRecord(Direction.RECEIVE, "Unknown Peer (192.168.1.50)", "untrusted_script.sh", "2.1 KB",
+                    TransferStatus.REJECTED, "3 hours ago"),
+            new HistoryRecord(Direction.SEND, "Bob (ThinkPad)", "archive_raw.iso", "650 MB", TransferStatus.CANCELLED,
+                    "Yesterday"));
 
     private String selectedFileName = "annual_report_confidential.pdf";
     private long selectedFileSize = (long) (14.2 * 1024 * 1024);
@@ -162,11 +203,28 @@ public class MainApp extends Application {
     public void start(Stage primaryStage) {
         this.stage = primaryStage;
 
-        transfers.add(new TransferItem("trn-001", Direction.SEND, "Alice (MacBook)", contacts.get(0).fingerprint(),
-                "database_backup_oct2026.tar.gz", mb(420), mb(260), 14.8));
-        transfers.add(new TransferItem("trn-002", Direction.RECEIVE, "Bob (ThinkPad)", contacts.get(1).fingerprint(),
-                "dataset_neural_net_weights.bin", mb(180), mb(72), 9.4));
+        // 1. Initialiser la base de données SQLite
+        try {
+            Database database = new Database(
+                    Path.of("data", "encrypted-lan.db"));
 
+            database.initialize();
+
+            // 2. Créer le repository
+            ContactRepository contactRepository = new ContactRepository(database);
+
+            // 3. Créer le service
+            contactService = new ContactServiceImpl(contactRepository);
+
+            // 4. Charger les contacts depuis SQLite
+            contacts.setAll(contactService.list());
+
+        } catch (SQLException e) {
+            throw new IllegalStateException(
+                    "Impossible d'initialiser la base de données", e);
+        }
+
+        // Construction de l'interface
         BorderPane root = new BorderPane();
         root.setTop(buildTopBar());
         root.setLeft(buildSidebar());
@@ -183,7 +241,6 @@ public class MainApp extends Application {
         stage.show();
 
         navButtons.get("send").setSelected(true);
-        startSimulation();
     }
 
     private void addCss(Scene scene) {
@@ -198,7 +255,9 @@ public class MainApp extends Application {
 
         StackPane tile = new StackPane(icon(I_LOCK, "#818cf8", 18));
         tile.getStyleClass().add("icon-tile");
-        tile.setMinSize(32, 32); tile.setPrefSize(32, 32); tile.setMaxSize(32, 32);
+        tile.setMinSize(32, 32);
+        tile.setPrefSize(32, 32);
+        tile.setMaxSize(32, 32);
 
         Label title = lbl("Encrypted LAN File Transfer", "app-title");
         Label stack = badge("JavaFX 21 + MVVM", "indigo");
@@ -212,8 +271,10 @@ public class MainApp extends Application {
 
         Circle dot = new Circle(4, Color.web("#34d399"));
         FadeTransition pulse = new FadeTransition(Duration.seconds(1), dot);
-        pulse.setFromValue(1.0); pulse.setToValue(0.35);
-        pulse.setCycleCount(Animation.INDEFINITE); pulse.setAutoReverse(true);
+        pulse.setFromValue(1.0);
+        pulse.setToValue(0.35);
+        pulse.setCycleCount(Animation.INDEFINITE);
+        pulse.setAutoReverse(true);
         pulse.play();
         HBox socket = pill(dot, lbl("Socket:", "muted", "small"), lbl("0.0.0.0:8080", "mono", "text-slate", "small"));
 
@@ -237,7 +298,9 @@ public class MainApp extends Application {
     private Node buildSidebar() {
         VBox side = new VBox(4);
         side.getStyleClass().add("sidebar");
-        side.setPrefWidth(220); side.setMinWidth(220); side.setMaxWidth(220);
+        side.setPrefWidth(220);
+        side.setMinWidth(220);
+        side.setMaxWidth(220);
 
         Label navLabel = lbl("NAVIGATION", "section-label");
         navLabel.setPadding(new Insets(8, 12, 8, 12));
@@ -248,7 +311,8 @@ public class MainApp extends Application {
         Label transfersBadge = badge("0", "indigo");
         transfersBadge.textProperty().bind(Bindings.createStringBinding(
                 () -> String.valueOf(transfers.stream().filter(t -> isInFlight(t.getStatus())).count()), transfers));
-        ToggleButton bTransfers = navItem(group, "transfers", "Active Transfers", I_TRANSFER, "#34d399", transfersBadge);
+        ToggleButton bTransfers = navItem(group, "transfers", "Active Transfers", I_TRANSFER, "#34d399",
+                transfersBadge);
 
         Label contactsBadge = badge("0", "slate");
         contactsBadge.textProperty().bind(Bindings.size(contacts).asString());
@@ -258,7 +322,11 @@ public class MainApp extends Application {
 
         // Always keep one item selected + switch screen
         group.selectedToggleProperty().addListener((obs, old, now) -> {
-            if (now == null) { if (old != null) old.setSelected(true); return; }
+            if (now == null) {
+                if (old != null)
+                    old.setSelected(true);
+                return;
+            }
             showScreen((String) now.getUserData());
         });
 
@@ -281,7 +349,8 @@ public class MainApp extends Application {
         return side;
     }
 
-    private ToggleButton navItem(ToggleGroup group, String key, String text, String iconPath, String color, Label badge) {
+    private ToggleButton navItem(ToggleGroup group, String key, String text, String iconPath, String color,
+            Label badge) {
         ToggleButton btn = new ToggleButton();
         btn.getStyleClass().add("nav-item");
         btn.setToggleGroup(group);
@@ -320,7 +389,10 @@ public class MainApp extends Application {
         screens.put("contacts", buildContactsScreen());
         screens.put("history", buildHistoryScreen());
         center.getChildren().addAll(screens.values());
-        screens.values().forEach(n -> { n.setVisible(false); n.setManaged(false); });
+        screens.values().forEach(n -> {
+            n.setVisible(false);
+            n.setManaged(false);
+        });
         return center;
     }
 
@@ -332,14 +404,20 @@ public class MainApp extends Application {
         });
     }
 
-    private void selectScreen(String key) { navButtons.get(key).setSelected(true); }
+    private void selectScreen(String key) {
+        navButtons.get(key).setSelected(true);
+    }
 
-    /** Wraps content in a ScrollPane that always fits the viewport width (stretching). */
+    /**
+     * Wraps content in a ScrollPane that always fits the viewport width
+     * (stretching).
+     */
     private ScrollPane scrollable(Node content, double maxWidth) {
         StackPane holder = new StackPane(content);
         holder.setAlignment(Pos.TOP_CENTER);
         holder.setPadding(new Insets(24));
-        if (content instanceof Region r && maxWidth > 0) r.setMaxWidth(maxWidth);
+        if (content instanceof Region r && maxWidth > 0)
+            r.setMaxWidth(maxWidth);
         ScrollPane sp = new ScrollPane(holder);
         sp.setFitToWidth(true);
         sp.setHbarPolicy(ScrollPane.ScrollBarPolicy.NEVER);
@@ -374,36 +452,72 @@ public class MainApp extends Application {
         drop.setAlignment(Pos.CENTER);
         StackPane dropIcon = new StackPane(icon(I_UPLOAD, "#818cf8", 24));
         dropIcon.getStyleClass().add("drop-icon");
-        dropIcon.setMinSize(48, 48); dropIcon.setPrefSize(48, 48); dropIcon.setMaxSize(48, 48);
+        dropIcon.setMinSize(48, 48);
+        dropIcon.setPrefSize(48, 48);
+        dropIcon.setMaxSize(48, 48);
         dropTitle = lbl("Drag and drop file here, or click to browse disk", "text-slate");
         dropTitle.setStyle("-fx-font-size: 14px; -fx-font-weight: bold;");
-        dropSub = lbl("Chunked streaming handles files from 100 KB to 50+ GB without heap memory blowup", "text-soft", "small");
+        dropSub = lbl("Chunked streaming handles files from 100 KB to 50+ GB without heap memory blowup", "text-soft",
+                "small");
         dropSub.setWrapText(true);
         drop.getChildren().addAll(dropIcon, dropTitle, dropSub);
 
         drop.setOnMouseClicked(e -> {
             File f = new FileChooser().showOpenDialog(stage);
-            if (f != null) fileSelected(f.getName(), f.length());
+            if (f != null)
+                fileSelected(f.getName(), f.length());
         });
         drop.setOnDragOver(e -> {
-            if (e.getDragboard().hasFiles()) e.acceptTransferModes(TransferMode.COPY);
+            if (e.getDragboard().hasFiles())
+                e.acceptTransferModes(TransferMode.COPY);
             e.consume();
         });
         drop.setOnDragDropped(e -> {
             Dragboard db = e.getDragboard();
             boolean ok = db.hasFiles() && !db.getFiles().isEmpty();
-            if (ok) { File f = db.getFiles().get(0); fileSelected(f.getName(), f.length()); }
+            if (ok) {
+                File f = db.getFiles().get(0);
+                fileSelected(f.getName(), f.length());
+            }
             e.setDropCompleted(ok);
             e.consume();
         });
 
         // Contact selector card
         contactCombo = new ComboBox<>(contacts);
+        contactCombo.setConverter(new StringConverter<>() {
+        @Override
+        public String toString(Contact c) {
+        return c == null ? "" : c.alias();
+    }
+
+        @Override
+        public Contact fromString(String string) {
+        return null;
+    }
+});
+
+        contactCombo.setCellFactory(list -> new ListCell<>() {
+    @Override
+    protected void updateItem(Contact c, boolean empty) {
+        super.updateItem(c, empty);
+        setText(empty || c == null ? null : c.alias());
+    }
+});
+
+        contactCombo.setButtonCell(new ListCell<>() {
+    @Override
+    protected void updateItem(Contact c, boolean empty) {
+        super.updateItem(c, empty);
+        setText(empty || c == null ? null : c.alias());
+    }
+});
         contactCombo.setMaxWidth(Double.MAX_VALUE);
         recipientFp = lbl("Fingerprint: Select contact...", "mono", "fp-box", "fp-box-soft");
         recipientFp.setMaxWidth(Double.MAX_VALUE);
         contactCombo.getSelectionModel().selectedItemProperty().addListener((o, a, c) -> {
-            recipientFp.setText(c == null ? "Fingerprint: Select contact..." : "Target Fingerprint: " + c.fingerprint());
+            recipientFp
+                    .setText(c == null ? "Fingerprint: Select contact..." : "Target Fingerprint: " + c.fingerprint());
         });
         contacts.addListener((javafx.collections.ListChangeListener<Contact>) ch -> {
             if (contactCombo.getSelectionModel().isEmpty() && !contacts.isEmpty())
@@ -421,7 +535,8 @@ public class MainApp extends Application {
 
         HBox grid = new HBox(16, contactCard, securityCard);
         for (VBox c : List.of(contactCard, securityCard)) {
-            c.setPrefWidth(100); c.setMaxWidth(Double.MAX_VALUE);
+            c.setPrefWidth(100);
+            c.setMaxWidth(Double.MAX_VALUE);
             HBox.setHgrow(c, Priority.ALWAYS);
         }
 
@@ -470,11 +585,30 @@ public class MainApp extends Application {
     }
 
     private void startTransfer() {
-        Contact c = contactCombo.getValue() != null ? contactCombo.getValue() : contacts.get(0);
-        transfers.add(0, new TransferItem("trn-" + (int) (Math.random() * 9000 + 1000), Direction.SEND,
-                c.alias(), c.fingerprint(), selectedFileName, selectedFileSize, 0, 12 + Math.random() * 6));
-        selectScreen("transfers");
+    Contact c = contactCombo.getValue();
+
+    if (c == null) {
+        Alert alert = new Alert(Alert.AlertType.WARNING);
+        alert.setTitle("No Contact Selected");
+        alert.setHeaderText("No destination contact");
+        alert.setContentText("Please add a contact before starting a transfer.");
+        alert.showAndWait();
+        return;
     }
+
+    transfers.add(0, new TransferItem(
+            "trn-" + (int) (Math.random() * 9000 + 1000),
+            Direction.SEND,
+            c.alias(),
+            c.fingerprint(),
+            selectedFileName,
+            selectedFileSize,
+            0,
+            12 + Math.random() * 6
+    ));
+
+    selectScreen("transfers");
+}
 
     // ======================================================= SCREEN: TRANSFERS
     private Node buildTransfersScreen() {
@@ -504,16 +638,41 @@ public class MainApp extends Application {
     }
 
     private void spawnTestTransfer() {
-        Contact c = contacts.get((int) (Math.random() * contacts.size()));
-        String[] names = {"dataset_eval.bin", "video_demo_1080p.mkv", "disk_clone.img", "weights.pt"};
-        transfers.add(0, new TransferItem("trn-" + (int) (Math.random() * 9000 + 1000),
-                Math.random() > 0.5 ? Direction.SEND : Direction.RECEIVE,
-                c.alias(), c.fingerprint(), names[(int) (Math.random() * names.length)],
-                (long) ((80 + Math.random() * 300) * 1048576), 0, 9 + Math.random() * 8));
+
+    // Vérifier qu'il existe au moins un contact
+    if (contacts.isEmpty()) {
+        Alert alert = new Alert(Alert.AlertType.WARNING);
+        alert.setTitle("No Contacts");
+        alert.setHeaderText("No contact available");
+        alert.setContentText("Please add a contact before simulating a transfer.");
+        alert.showAndWait();
+        return;
     }
 
+    Contact c = contacts.get((int) (Math.random() * contacts.size()));
+
+    String[] names = {
+        "dataset_eval.bin",
+        "video_demo_1080p.mkv",
+        "disk_clone.img",
+        "weights.pt"
+    };
+
+    transfers.add(0, new TransferItem(
+            "trn-" + (int) (Math.random() * 9000 + 1000),
+            Math.random() > 0.5 ? Direction.SEND : Direction.RECEIVE,
+            c.alias(),
+            c.fingerprint(),
+            names[(int) (Math.random() * names.length)],
+            (long) ((80 + Math.random() * 300) * 1048576),
+            0,
+            9 + Math.random() * 8
+    ));
+}
+
     private void cancelTransfer(TransferItem t) {
-        if (t.getStatus() != TransferStatus.IN_PROGRESS) return;
+        if (t.getStatus() != TransferStatus.IN_PROGRESS)
+            return;
         t.setStatus(TransferStatus.CANCELLED);
         history.add(0, new HistoryRecord(t.direction, t.contactAlias, t.fileName,
                 fmtMb(t.fileSize) + " MB", TransferStatus.CANCELLED, "Just now"));
@@ -523,9 +682,13 @@ public class MainApp extends Application {
     private abstract class RowCell extends TableCell<TransferItem, TransferItem> {
         private TransferItem current;
         private Node node;
-        private final InvalidationListener listener = o -> { if (current != null) refresh(current); };
+        private final InvalidationListener listener = o -> {
+            if (current != null)
+                refresh(current);
+        };
 
         protected abstract Node build();
+
         protected abstract void refresh(TransferItem t);
 
         @Override
@@ -536,8 +699,12 @@ public class MainApp extends Application {
                 current.bytesDoneProperty().removeListener(listener);
                 current = null;
             }
-            if (empty || item == null) { setGraphic(null); return; }
-            if (node == null) node = build();
+            if (empty || item == null) {
+                setGraphic(null);
+                return;
+            }
+            if (node == null)
+                node = build();
             current = item;
             item.statusProperty().addListener(listener);
             item.bytesDoneProperty().addListener(listener);
@@ -548,16 +715,31 @@ public class MainApp extends Application {
 
     private class DirCell extends RowCell {
         private final Label l = new Label();
-        @Override protected Node build() { return l; }
-        @Override protected void refresh(TransferItem t) { dirBadge(l, t.direction); }
+
+        @Override
+        protected Node build() {
+            return l;
+        }
+
+        @Override
+        protected void refresh(TransferItem t) {
+            dirBadge(l, t.direction);
+        }
     }
 
     private class FileCell extends RowCell {
         private final Label name = lbl("", "text-slate");
         private final Label size = lbl("", "mono", "muted", "small");
         private final VBox box = new VBox(2, name, size);
-        @Override protected Node build() { name.setStyle("-fx-font-weight: bold;"); return box; }
-        @Override protected void refresh(TransferItem t) {
+
+        @Override
+        protected Node build() {
+            name.setStyle("-fx-font-weight: bold;");
+            return box;
+        }
+
+        @Override
+        protected void refresh(TransferItem t) {
             name.setText(t.fileName);
             name.setTooltip(new Tooltip(t.fileName));
             size.setText(fmtMb(t.fileSize) + " MB");
@@ -568,8 +750,18 @@ public class MainApp extends Application {
         private final Label alias = lbl("", "text-soft");
         private final Label fp = lbl("", "mono", "text-soft", "tiny");
         private final VBox box = new VBox(2, alias, fp);
-        @Override protected Node build() { alias.setStyle("-fx-font-weight: bold;"); return box; }
-        @Override protected void refresh(TransferItem t) { alias.setText(t.contactAlias); fp.setText(t.contactFp); }
+
+        @Override
+        protected Node build() {
+            alias.setStyle("-fx-font-weight: bold;");
+            return box;
+        }
+
+        @Override
+        protected void refresh(TransferItem t) {
+            alias.setText(t.contactAlias);
+            fp.setText(t.contactFp);
+        }
     }
 
     private class ProgressCell extends RowCell {
@@ -577,6 +769,7 @@ public class MainApp extends Application {
         private final Label speed = lbl("", "mono", "muted", "tiny");
         private final ProgressBar bar = new ProgressBar(0);
         private final VBox box;
+
         ProgressCell() {
             Region sp = new Region();
             HBox.setHgrow(sp, Priority.ALWAYS);
@@ -586,24 +779,39 @@ public class MainApp extends Application {
             box = new VBox(4, top, bar);
             box.setFillWidth(true);
         }
-        @Override protected Node build() { return box; }
-        @Override protected void refresh(TransferItem t) {
+
+        @Override
+        protected Node build() {
+            return box;
+        }
+
+        @Override
+        protected void refresh(TransferItem t) {
             double p = Math.min(1.0, t.getBytesDone() / t.fileSize);
             info.setText(String.format(Locale.ROOT, "%d%% (%s / %s MB)", Math.round(p * 100),
                     fmtMb(t.getBytesDone()), fmtMb(t.fileSize)));
             speed.setText(t.getStatus() == TransferStatus.IN_PROGRESS
-                    ? String.format(Locale.ROOT, "%.1f MB/s", t.speedMBs) : "--");
+                    ? String.format(Locale.ROOT, "%.1f MB/s", t.speedMBs)
+                    : "--");
             bar.setProgress(p);
             if (t.getStatus() == TransferStatus.COMPLETED) {
-                if (!bar.getStyleClass().contains("done")) bar.getStyleClass().add("done");
-            } else bar.getStyleClass().remove("done");
+                if (!bar.getStyleClass().contains("done"))
+                    bar.getStyleClass().add("done");
+            } else
+                bar.getStyleClass().remove("done");
         }
     }
 
     private class StatusCell extends RowCell {
         private final Label l = new Label();
-        @Override protected Node build() { return l; }
-        @Override protected void refresh(TransferItem t) {
+
+        @Override
+        protected Node build() {
+            return l;
+        }
+
+        @Override
+        protected void refresh(TransferItem t) {
             l.setText(t.getStatus().name());
             setBadge(l, statusVariant(t.getStatus()));
         }
@@ -614,13 +822,23 @@ public class MainApp extends Application {
         private final Label dash = lbl("\u2014", "muted");
         private final StackPane box = new StackPane(cancel, dash);
         private TransferItem item;
+
         ActionCell() {
             cancel.getStyleClass().add("cancel");
-            cancel.setOnAction(e -> { if (item != null) cancelTransfer(item); });
+            cancel.setOnAction(e -> {
+                if (item != null)
+                    cancelTransfer(item);
+            });
             box.setAlignment(Pos.CENTER_RIGHT);
         }
-        @Override protected Node build() { return box; }
-        @Override protected void refresh(TransferItem t) {
+
+        @Override
+        protected Node build() {
+            return box;
+        }
+
+        @Override
+        protected void refresh(TransferItem t) {
             item = t;
             boolean running = t.getStatus() == TransferStatus.IN_PROGRESS;
             cancel.setVisible(running);
@@ -628,14 +846,18 @@ public class MainApp extends Application {
         }
     }
 
-    private TableColumn<TransferItem, TransferItem> rowCol(String title, Supplier<TableCell<TransferItem, TransferItem>> cell) {
+    private TableColumn<TransferItem, TransferItem> rowCol(String title,
+            Supplier<TableCell<TransferItem, TransferItem>> cell) {
         TableColumn<TransferItem, TransferItem> c = new TableColumn<>(title);
         c.setCellValueFactory(cd -> new ReadOnlyObjectWrapper<>(cd.getValue()));
         c.setCellFactory(col -> cell.get());
         return c;
     }
 
-    /** Proportional column width: column width = table width * pct (keeps the table stretched). */
+    /**
+     * Proportional column width: column width = table width * pct (keeps the table
+     * stretched).
+     */
     private <S> void addCol(TableView<S> table, TableColumn<S, ?> col, double pct) {
         col.prefWidthProperty().bind(table.widthProperty().multiply(pct));
         col.setSortable(false);
@@ -682,39 +904,153 @@ public class MainApp extends Application {
         Circle dot = new Circle(4, Color.web("#22d3ee"));
         Label alias = lbl(c.alias(), "text-slate");
         alias.setStyle("-fx-font-weight: bold;");
+
         HBox nameRow = new HBox(6, dot, alias);
         nameRow.setAlignment(Pos.CENTER_LEFT);
-        VBox info = new VBox(2, nameRow, lbl(c.host() + ":" + c.port(), "mono", "muted", "small"));
 
+        VBox info = new VBox(
+                2,
+                nameRow,
+                lbl(c.host() + ":" + c.port(), "mono", "muted", "small"));
+
+        // Bouton Edit
+        Button edit = new Button("Edit");
+        edit.getStyleClass().addAll("btn", "btn-ghost");
+        edit.setTooltip(new Tooltip("Edit Contact"));
+        edit.setOnAction(e -> showEditContactDialog(c));
+
+        // Bouton Delete
         Button del = new Button();
         del.getStyleClass().add("icon-btn");
         del.setGraphic(icon(I_TRASH, "#64748b", 16));
         del.setTooltip(new Tooltip("Delete Contact"));
-        del.setOnAction(e -> contacts.remove(c));
+
+        del.setOnAction(e -> {
+            try {
+                contactService.remove(c.id());
+                contacts.remove(c);
+            } catch (Exception ex) {
+                Alert alert = new Alert(Alert.AlertType.ERROR);
+                alert.setTitle("Delete Error");
+                alert.setHeaderText("Unable to delete contact");
+                alert.setContentText(ex.getMessage());
+                alert.showAndWait();
+            }
+        });
+
         Region sp = new Region();
         HBox.setHgrow(sp, Priority.ALWAYS);
-        HBox top = new HBox(info, sp, del);
+
+        HBox top = new HBox(info, sp, edit, del);
         top.setAlignment(Pos.TOP_LEFT);
+        top.setSpacing(8);
 
         Label fpTitle = lbl("RSA PUBLIC FINGERPRINT", "muted", "tiny");
         fpTitle.setStyle("-fx-font-weight: bold;");
+
         Label fp = lbl(c.fingerprint(), "mono", "fp-box");
         fp.setMaxWidth(Double.MAX_VALUE);
 
         Circle ok = new Circle(3, Color.web("#34d399"));
-        HBox reach = new HBox(4, ok, lbl("Reachable", "text-emerald", "tiny"));
+        HBox reach = new HBox(
+                4, ok, lbl("Reachable", "text-emerald", "tiny"));
         reach.setAlignment(Pos.CENTER_LEFT);
+
         Hyperlink send = new Hyperlink("Send File \u2192");
-        send.setOnAction(e -> { contactCombo.getSelectionModel().select(c); selectScreen("send"); });
+        send.setOnAction(e -> {
+            contactCombo.getSelectionModel().select(c);
+            selectScreen("send");
+        });
+
         Region sp2 = new Region();
         HBox.setHgrow(sp2, Priority.ALWAYS);
+
         HBox footer = new HBox(reach, sp2, send);
         footer.setAlignment(Pos.CENTER_LEFT);
         footer.getStyleClass().add("divider");
 
         VBox card = card(top, new VBox(4, fpTitle, fp), footer);
         card.setMaxWidth(Double.MAX_VALUE);
+
         return card;
+    }
+
+    private void showEditContactDialog(Contact c) {
+        Stage d = new Stage();
+        d.initOwner(stage);
+        d.initModality(Modality.APPLICATION_MODAL);
+        d.setTitle("Edit Contact");
+        d.setResizable(false);
+
+        TextField alias = new TextField(c.alias());
+        TextField host = new TextField(c.host());
+        TextField port = new TextField(String.valueOf(c.port()));
+
+        Label error = lbl("", "text-rose", "small");
+
+        Button cancel = new Button("Cancel");
+        cancel.getStyleClass().addAll("btn", "btn-ghost");
+        cancel.setOnAction(e -> d.close());
+
+        Button save = new Button("Save Changes");
+        save.getStyleClass().addAll("btn", "btn-primary");
+
+        save.setOnAction(e -> {
+            int p;
+
+            try {
+                p = Integer.parseInt(port.getText().trim());
+            } catch (NumberFormatException ex) {
+                p = -1;
+            }
+
+            if (alias.getText().isBlank()
+                    || host.getText().isBlank()
+                    || p < 1 || p > 65535) {
+                error.setText("Please enter valid information.");
+                return;
+            }
+
+            try {
+                Contact updated = contactService.update(
+                        c.id(),
+                        alias.getText().trim(),
+                        host.getText().trim(),
+                        p);
+
+                int index = contacts.indexOf(c);
+
+                if (index >= 0) {
+                    contacts.set(index, updated);
+                }
+
+                d.close();
+
+            } catch (Exception ex) {
+                error.setText("Update failed: " + ex.getMessage());
+            }
+        });
+
+        HBox buttons = new HBox(8, cancel, save);
+        buttons.setAlignment(Pos.CENTER_RIGHT);
+
+        VBox root = new VBox(
+                12,
+                lbl("Edit Contact", "dialog-title"),
+                new VBox(4, lbl("Peer Alias / Name", "text-soft"), alias),
+                new VBox(4, lbl("LAN IP Address", "text-soft"), host),
+                new VBox(4, lbl("Port", "text-soft"), port),
+                error,
+                buttons);
+
+        root.getStyleClass().add("dialog-root");
+        root.setPadding(new Insets(24));
+
+        Scene s = new Scene(root, 400, 350);
+        addCss(s);
+
+        d.setScene(s);
+        d.showAndWait();
     }
 
     private void showAddContactDialog() {
@@ -724,51 +1060,117 @@ public class MainApp extends Application {
         d.setTitle("Add New LAN Peer Contact");
         d.setResizable(false);
 
-        TextField alias = new TextField(); alias.setPromptText("e.g., Bob Laptop");
-        TextField host = new TextField();  host.setPromptText("192.168.1.120");
+        TextField alias = new TextField();
+        alias.setPromptText("e.g., Bob Laptop");
+
+        TextField host = new TextField();
+        host.setPromptText("192.168.1.120");
+
         TextField port = new TextField("8080");
-        TextField fp = new TextField();    fp.setPromptText("SHA256:4a8b...19e0");
-        fp.getStyleClass().add("mono");
         port.setPrefWidth(80);
-        HBox.setHgrow(host, Priority.ALWAYS);
+
+        TextField pubFile = new TextField();
+        pubFile.setPromptText("Select a .pub file...");
+        pubFile.setEditable(false);
+
+        Button browse = new Button("Browse");
+        browse.getStyleClass().addAll("btn", "btn-ghost");
+
+        browse.setOnAction(e -> {
+            FileChooser chooser = new FileChooser();
+            chooser.setTitle("Select Public Key File");
+            chooser.getExtensionFilters().add(
+                    new FileChooser.ExtensionFilter("Public Key Files", "*.pub"));
+
+            File selectedFile = chooser.showOpenDialog(d);
+
+            if (selectedFile != null) {
+                pubFile.setText(selectedFile.getAbsolutePath());
+            }
+        });
+
+        HBox fileRow = new HBox(8, pubFile, browse);
+        HBox.setHgrow(pubFile, Priority.ALWAYS);
 
         Label error = lbl("", "text-rose", "small");
-        Label hint = lbl("Obtained from peer's public key file (.pub)", "text-soft", "tiny");
+        Label hint = lbl(
+                "Select the peer's public key file (.pub).",
+                "text-soft", "tiny");
 
         Button cancel = new Button("Cancel");
         cancel.getStyleClass().addAll("btn", "btn-ghost");
         cancel.setOnAction(e -> d.close());
+
         Button save = new Button("Save Contact");
         save.getStyleClass().addAll("btn", "btn-primary");
         save.setStyle("-fx-padding: 8 16;");
+
         save.setOnAction(e -> {
+            String contactAlias = alias.getText().trim();
+            String contactHost = host.getText().trim();
+            String filePath = pubFile.getText().trim();
+
             int p;
-            try { p = Integer.parseInt(port.getText().trim()); } catch (NumberFormatException ex) { p = -1; }
-            if (alias.getText().isBlank() || host.getText().isBlank() || fp.getText().isBlank() || p < 1 || p > 65535) {
+
+            try {
+                p = Integer.parseInt(port.getText().trim());
+            } catch (NumberFormatException ex) {
+                p = -1;
+            }
+
+            if (contactAlias.isBlank()
+                    || contactHost.isBlank()
+                    || filePath.isBlank()
+                    || p < 1 || p > 65535) {
+
                 error.setText("Please fill all fields with valid values (port 1-65535).");
                 return;
             }
-            contacts.add(new Contact(nextContactId++, alias.getText().trim(), host.getText().trim(), p, fp.getText().trim()));
-            d.close();
+
+            try {
+                Path pubPath = Path.of(filePath);
+
+                Contact created = contactService.importFromPubFile(
+                        pubPath, contactAlias, contactHost, p);
+
+                contacts.add(created);
+
+                d.close();
+
+            } catch (Exception ex) {
+                error.setText("Error adding contact: " + ex.getMessage());
+            }
         });
+
         HBox buttons = new HBox(8, cancel, save);
         buttons.setAlignment(Pos.CENTER_RIGHT);
 
-        HBox hostPort = new HBox(8, new VBox(4, lbl("LAN IP Address", "text-soft"), host),
+        HBox hostPort = new HBox(
+                8,
+                new VBox(4, lbl("LAN IP Address", "text-soft"), host),
                 new VBox(4, lbl("Port", "text-soft"), port));
+
         HBox.setHgrow(hostPort.getChildren().get(0), Priority.ALWAYS);
 
-        VBox root = new VBox(12,
+        VBox root = new VBox(
+                12,
                 lbl("Add New LAN Peer Contact", "dialog-title"),
                 new VBox(4, lbl("Peer Alias / Name", "text-soft"), alias),
                 hostPort,
-                new VBox(4, lbl("Public Key Fingerprint (SHA-256)", "text-soft"), fp, hint),
-                error, buttons);
+                new VBox(
+                        4,
+                        lbl("Public Key File", "text-soft"),
+                        fileRow,
+                        hint),
+                error,
+                buttons);
+
         root.getStyleClass().add("dialog-root");
         root.setPadding(new Insets(24));
 
-        Scene s = new Scene(root, 440, 360);
+        Scene s = new Scene(root, 440, 390);
         addCss(s);
+
         d.setScene(s);
         d.showAndWait();
     }
@@ -788,23 +1190,30 @@ public class MainApp extends Application {
         table.setFixedCellSize(48);
 
         TableColumn<HistoryRecord, HistoryRecord> dir = histCol("DIR", (cell, h) -> {
-            Label l = new Label(); dirBadge(l, h.direction()); cell.setGraphic(l);
+            Label l = new Label();
+            dirBadge(l, h.direction());
+            cell.setGraphic(l);
         });
         TableColumn<HistoryRecord, HistoryRecord> file = histCol("FILE NAME", (cell, h) -> {
-            Label l = lbl(h.fileName(), "text-slate"); l.setStyle("-fx-font-weight: bold;"); cell.setGraphic(l);
-        });
-        TableColumn<HistoryRecord, HistoryRecord> contact = histCol("CONTACT", (cell, h) -> {
-            Label l = lbl(h.contactAlias(), "text-soft"); l.setStyle("-fx-font-weight: bold;"); cell.setGraphic(l);
-        });
-        TableColumn<HistoryRecord, HistoryRecord> size = histCol("SIZE", (cell, h) ->
-                cell.setGraphic(lbl(h.fileSize(), "mono", "muted")));
-        TableColumn<HistoryRecord, HistoryRecord> state = histCol("TERMINAL STATE", (cell, h) -> {
-            Label l = lbl(h.status().name(), h.status() == TransferStatus.COMPLETED ? "text-emerald" : "text-rose", "small");
+            Label l = lbl(h.fileName(), "text-slate");
             l.setStyle("-fx-font-weight: bold;");
             cell.setGraphic(l);
         });
-        TableColumn<HistoryRecord, HistoryRecord> date = histCol("DATE", (cell, h) ->
-                cell.setGraphic(lbl(h.date(), "muted", "small")));
+        TableColumn<HistoryRecord, HistoryRecord> contact = histCol("CONTACT", (cell, h) -> {
+            Label l = lbl(h.contactAlias(), "text-soft");
+            l.setStyle("-fx-font-weight: bold;");
+            cell.setGraphic(l);
+        });
+        TableColumn<HistoryRecord, HistoryRecord> size = histCol("SIZE",
+                (cell, h) -> cell.setGraphic(lbl(h.fileSize(), "mono", "muted")));
+        TableColumn<HistoryRecord, HistoryRecord> state = histCol("TERMINAL STATE", (cell, h) -> {
+            Label l = lbl(h.status().name(), h.status() == TransferStatus.COMPLETED ? "text-emerald" : "text-rose",
+                    "small");
+            l.setStyle("-fx-font-weight: bold;");
+            cell.setGraphic(l);
+        });
+        TableColumn<HistoryRecord, HistoryRecord> date = histCol("DATE",
+                (cell, h) -> cell.setGraphic(lbl(h.date(), "muted", "small")));
 
         addCol(table, dir, 0.08);
         addCol(table, file, 0.34);
@@ -824,9 +1233,13 @@ public class MainApp extends Application {
         TableColumn<HistoryRecord, HistoryRecord> c = new TableColumn<>(title);
         c.setCellValueFactory(cd -> new ReadOnlyObjectWrapper<>(cd.getValue()));
         c.setCellFactory(col -> new TableCell<>() {
-            @Override protected void updateItem(HistoryRecord h, boolean empty) {
+            @Override
+            protected void updateItem(HistoryRecord h, boolean empty) {
                 super.updateItem(h, empty);
-                if (empty || h == null) { setGraphic(null); return; }
+                if (empty || h == null) {
+                    setGraphic(null);
+                    return;
+                }
                 renderer.accept(this, h);
             }
         });
@@ -855,7 +1268,8 @@ public class MainApp extends Application {
     // ============================================== incoming transfer (F11)
     private void simulateIncoming() {
         Contact sender = contacts.isEmpty() ? null : contacts.get(0);
-        if (sender == null) return;
+        if (sender == null)
+            return;
         String file = "financial_audit_q3.xlsx";
 
         boolean accepted = showIncomingDialog(sender, file, "28.5 MB");
@@ -875,17 +1289,20 @@ public class MainApp extends Application {
         d.initModality(Modality.APPLICATION_MODAL);
         d.setTitle("Incoming Encrypted LAN Transfer");
         d.setResizable(false);
-        boolean[] accepted = {false};
+        boolean[] accepted = { false };
 
         StackPane tile = new StackPane(icon(I_WARN, "#fbbf24", 20));
         tile.getStyleClass().add("warn-tile");
-        tile.setMinSize(40, 40); tile.setPrefSize(40, 40); tile.setMaxSize(40, 40);
+        tile.setMinSize(40, 40);
+        tile.setPrefSize(40, 40);
+        tile.setMaxSize(40, 40);
         VBox titles = new VBox(2, lbl("Incoming Encrypted LAN Transfer", "dialog-title"),
                 lbl("A peer has initiated a signed transfer request (F11).", "muted", "small"));
         HBox head = new HBox(12, tile, titles);
         head.setAlignment(Pos.TOP_LEFT);
 
-        HBox sig = new HBox(6, icon(I_SHIELD, "#34d399", 14), lbl("Valid (Matches Known Contact)", "mono", "text-emerald", "small"));
+        HBox sig = new HBox(6, icon(I_SHIELD, "#34d399", 14),
+                lbl("Valid (Matches Known Contact)", "mono", "text-emerald", "small"));
         sig.setAlignment(Pos.CENTER_RIGHT);
         Region sigSp = new Region();
         HBox.setHgrow(sigSp, Priority.ALWAYS);
@@ -910,7 +1327,10 @@ public class MainApp extends Application {
         reject.setOnAction(e -> d.close());
         Button accept = new Button("Accept & Decrypt");
         accept.getStyleClass().addAll("btn", "btn-success");
-        accept.setOnAction(e -> { accepted[0] = true; d.close(); });
+        accept.setOnAction(e -> {
+            accepted[0] = true;
+            d.close();
+        });
         HBox buttons = new HBox(12, reject, accept);
         buttons.setAlignment(Pos.CENTER_RIGHT);
 
@@ -926,11 +1346,15 @@ public class MainApp extends Application {
     }
 
     // ================================================ background simulation
-    /** Stand-in for the ExecutorService workers; ticks every 400 ms on the FX thread. */
+    /**
+     * Stand-in for the ExecutorService workers; ticks every 400 ms on the FX
+     * thread.
+     */
     private void startSimulation() {
         Timeline sim = new Timeline(new KeyFrame(Duration.millis(400), e -> {
             for (TransferItem t : List.copyOf(transfers)) {
-                if (t.getStatus() != TransferStatus.IN_PROGRESS) continue;
+                if (t.getStatus() != TransferStatus.IN_PROGRESS)
+                    continue;
                 double next = t.getBytesDone() + (1.2 + Math.random() * 0.8) * 1048576;
                 if (next >= t.fileSize) {
                     t.setBytesDone(t.fileSize);
@@ -980,9 +1404,13 @@ public class MainApp extends Application {
         return l;
     }
 
-    private static long mb(double megabytes) { return (long) (megabytes * 1024 * 1024); }
+    private static long mb(double megabytes) {
+        return (long) (megabytes * 1024 * 1024);
+    }
 
-    private static String fmtMb(double bytes) { return String.format(Locale.ROOT, "%.1f", bytes / 1048576.0); }
+    private static String fmtMb(double bytes) {
+        return String.format(Locale.ROOT, "%.1f", bytes / 1048576.0);
+    }
 
     /** Heroicons-style outline icon from an SVG path, scaled to {@code size} px. */
     private static Node icon(String path, String color, double size) {
@@ -997,9 +1425,13 @@ public class MainApp extends Application {
         p.setScaleX(s);
         p.setScaleY(s);
         StackPane box = new StackPane(p);
-        box.setMinSize(size, size); box.setPrefSize(size, size); box.setMaxSize(size, size);
+        box.setMinSize(size, size);
+        box.setPrefSize(size, size);
+        box.setMaxSize(size, size);
         return box;
     }
 
-    public static void main(String[] args) { launch(args); }
+    public static void main(String[] args) {
+        launch(args);
+    }
 }
