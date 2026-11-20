@@ -64,6 +64,15 @@ public class FingerprintTest {
         );
     }
     @Test
+    void rejectsMalformedFingerprintForDisplay() {
+        for (String invalid : new String[] {
+                "", "a".repeat(63), "a".repeat(65), "g".repeat(64),
+                "A".repeat(64), " ".repeat(64)}) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> Fingerprint.formatForDisplay(invalid));
+        }
+    }
+    @Test
     void hashesEncodedBytesCorrectly() throws Exception {
         PublicKey testKey = new PublicKey() {
 
