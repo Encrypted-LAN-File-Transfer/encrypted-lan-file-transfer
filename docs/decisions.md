@@ -1,97 +1,120 @@
+# Architecture decisions — Encrypted LAN File Transfer
 
-# Architecture Decisions — Transfer Module
+**Scope:** integrated architecture (M1 Network, M2 Framing, Crypto, M5 Contacts/Persistence, M7 Transfer, UI)  
+**Review baseline:** uploaded `encrypted-lan-file-transfer-develop (4).zip`, inspected 2026-11-20  
+**Status:** **DRAFT FOR TEAM REVIEW — not an approved specification**  
+**Owners for review:** M1 / M2 / Crypto / M5 / M7 / UI  
+**Related:** `docs/protocol.md`, `docs/database/data-dictionary.md`, `src/main/resources/schema.sql`
 
-**Project:** Encrypted LAN File Transfer
-**Jira:** ELAN-6
-**Owner:** M7
-**Status:** Proposed — Pending Team Approval
+> **Reading convention:** **IMPLEMENTED** means verified in this archive; **PROPOSED** is an integration decision not yet merged; **OPEN** must be agreed before interoperability. These are not interchangeable. This document replaces the outdated claim of “18 tests” and the module-only scope of the previous document. It does **not** claim team approval.
 
-## 1. Purpose
+## 1. Scope, ownership, module boundaries
 
-The transfer module coordinates file transfers between the
-UI, Network, Crypto, and Contacts modules.
+| Area | Implemented in current archive | Responsibility / next step |
+|---|---|---|
+| M1 TCP connections | `NetworkService`, `NetworkServiceImp`, `ConnectionListener`, `PeerConnection`, `ConnectionLimiter` | Open/accept/close sockets; notify peers; enforce connection limit. No transfer protocol business logic. |
+| M2 framing | `Message`, `MessageType`, `MessageCodec`; see `protocol.md` | Encode/decode TYPE/LENGTH/PAYLOAD; payload bytes remain opaque. |
+| Crypto | `KeyPairManager`, `Fingerprint`, `SessionKey`, `AesGcmChunkCipher` | Crypto primitives exist; **peer authentication, key exchange, nonce derivation and secure session integration are not established by these classes**. |
+| M5 contacts | `Contact`, `ContactService`, `ContactServiceImpl`, `ContactRepository` | Contact identity and address book. |
+| M5 persistence | `Database`, `schema.sql`, `ContactRepository` | SQLite initialization and contacts persistence; **no `TransferRecordRepository` is present**. |
+| M7 transfer | `Transfer`, `TransferStatus`, `SafeFileName`, `TransferException`, `TransferService` and `TransferListener` interfaces | Transfer state, file-name safety; **no `TransferServiceImpl`, file receiver/writer, payload codec or end-to-end pipeline**. |
+| UI | `MainApp` | UI exists; transfer/contact demo data and simulated actions are present; not evidence of end-to-end integration. |
 
-It does not implement encryption or TCP communication directly.
+**IMPLEMENTED:** The M1 connection limit is **10 connections total** (incoming + outgoing) per `NetworkServiceImp` instance, through a shared `ConnectionLimiter`. The configurable limiter default is also 10. An established connection is not the same as an active transfer; **no global maximum concurrent transfers is implemented**. M1 sets a 5,000 ms connect timeout and a 30,000 ms socket-read timeout on its outgoing sockets. Incoming timeout behavior must not be assumed equivalent without further review.
 
-## 2. Transfer Model
+## 2. Existing transfer model and state machine — IMPLEMENTED
 
-- Transfer: represents a file transfer.
-- Direction: SEND or RECEIVE.
-- TransferStatus: defines the transfer lifecycle.
+`Transfer` holds `UUID id`, validated NFC `fileName`, `Direction` (`SEND` / `RECEIVE`), `long totalBytes`, nullable `Long contactId`, atomic `bytesDone`, `TransferStatus status`, and nullable `Instant startedAt`.
 
-Lifecycle:
+- The existing `Transfer(String, Direction, long)` constructor is preserved; an overload accepts `Long contactId`.
+- `Transfer.incoming(UUID, String, long[, Long])` preserves the remote UUID and creates `Direction.RECEIVE`.
+- Validations: name via `SafeFileName`, non-null direction/id, non-negative size, positive contact ID if present.
+- `addBytes(long)` rejects nonpositive increments and over-limit totals using an `AtomicLong` compare-and-set loop. It is **not currently restricted by transfer status**.
+- `moveTo()` is synchronized; `status` is volatile. **Currently `startedAt` becomes non-null only on the first transition to `IN_PROGRESS`.**
 
-PENDING -> AWAITING_ACCEPT -> IN_PROGRESS -> COMPLETED
+| Current state | Allowed next states |
+|---|---|
+| `PENDING` | `AWAITING_ACCEPT`, `FAILED` |
+| `AWAITING_ACCEPT` | `IN_PROGRESS`, `REJECTED`, `FAILED`, `CANCELLED` |
+| `IN_PROGRESS` | `COMPLETED`, `CANCELLED`, `FAILED` |
+| `COMPLETED`, `REJECTED`, `FAILED`, `CANCELLED` | none |
 
-Alternative terminal states:
-REJECTED, FAILED, CANCELLED.
+**OPEN:** Determine which local and remote events cause each transition, how an early cancellation is represented (`PENDING -> CANCELLED` is currently invalid), and whether `COMPLETED` requires `bytesDone == totalBytes` and authenticated final acknowledgment. Do not change `TransferStatus.canMoveTo()` without a compatibility review.
 
-All state changes must respect TransferStatus.canMoveTo().
+## 3. Contact identity contract — PROPOSED, strongly supported by M5
 
-## 3. TransferService Contract
+- **PROPOSED:** Use `Long contactId` in `TransferService.sendFile(Path file, Long contactId)` to match `Contact.id(): long`, `ContactService.findById(long)` and SQLite `transfer_records.contact_id INTEGER REFERENCES contacts(id)`.
+- **IMPLEMENTED mismatch:** Current `TransferService.sendFile(Path, String contactId)` still takes `String`; current `Transfer` stores nullable `Long`. This is a **public API change**, not already delivered.
+- Fingerprint is a **separate SHA-256 hex digest of the public key**, used for identity verification; it is not the contact database ID nor the hash of the transferred file.
+- SQLite allows nullable contact FK and `ON DELETE SET NULL`; `ContactService` may resolve a local numeric ID to `host`, `port`, and public key before connecting.
+- **OPEN:** Whether `sendFile` should accept `long` (required contact) or `Long` (nullable); behavior for an unknown/deleted contact, and whether remote, unknown senders are stored with `contactId = NULL`.
 
-TransferService defines the following operations:
+## 4. Timestamps and persistence — OPEN inconsistency
 
-- sendFile(Path file, String contactId)
-- acceptTransfer(UUID transferId, Path destination)
-- rejectTransfer(UUID transferId)
-- cancelTransfer(UUID transferId)
-- addListener(TransferListener listener)
-- removeListener(TransferListener listener)
+- **IMPLEMENTED:** `Transfer.startedAt` is `null` until `IN_PROGRESS`.
+- **IMPLEMENTED:** SQLite v1 `transfer_records.started_at TEXT NOT NULL`; `completed_at TEXT` nullable. The schema does not mandate a date string format and does not enforce status/timestamp correspondence.
+- **M5 proposal:** Use `startedAt` as the **creation time** assigned in `PENDING`, enabling a non-null database value from inception.
+- **RECOMMENDED PROPOSAL:** Adopt M5 semantics in a separate model/test PR; set creation time on construction, preserve it through status changes. Define `completedAt` as finalization time on any terminal state *if* agreed (schema column exists but the model does not expose it). Specify UTC ISO-8601 (`Instant.toString()`) for SQLite `TEXT` before implementing history writes.
+- **OPEN:** Migrate semantics safely; avoid silently redefining the meaning of `started_at` for already stored rows. No transfer history repository currently exists in this archive.
 
-The implementation will be developed in a later step.
+## 5. Framing and payload boundary — IMPLEMENTED vs PROPOSED
 
-## 4. TransferListener Contract
+**IMPLEMENTED by M2:** `TYPE` = 1 byte, `LENGTH` = 4-byte signed big-endian integer, `PAYLOAD` = exactly `LENGTH` raw bytes. Valid frame payload length: `0..1,048,576` bytes. Codes: `TRANSFER_OFFER=1`, `TRANSFER_ACCEPT=2`, `TRANSFER_REJECT=3`, `FILE_CHUNK=4`, `TRANSFER_COMPLETE=5`, `TRANSFER_ACK=6`, `TRANSFER_ERROR=7`. `MessageCodec` validates framing only. `PeerConnection.send` serializes writes; `receive` permits one reader at a time and wraps I/O errors in `NetworkException`.
 
-The listener provides three notifications:
+**PROPOSED with M2:** `DataOutputStream` / `DataInputStream` for **application payloads**, UUID as two big-endian longs, UTF-8 with explicit byte length (not Java's modified UTF-8 `writeUTF()`), chunk data 64 KiB, transfer-id in every message. The exact draft is in `docs/protocol.md` §8–§12. **No payload serialization class has been implemented in the archive.**
 
-- onStatusChanged(Transfer transfer)
-- onProgress(Transfer transfer)
-- onError(Transfer transfer, String message)
+**OPEN / blocking wire compatibility:** Final ACK strategy (per-chunk vs final), SHA-256 file digest placement and authenticity, error and rejection codes, whether chunks contain plaintext or ciphertext and how nonce/AAD/tags travel, authentication and key establishment, retransmission and resume behavior. None of these can be inferred from the framing class.
 
-The JavaFX module must update graphical components
-on the JavaFX Application Thread.
+## 6. File name and file write safety — IMPLEMENTED/INTEGRATION REQUIRED
 
-## 5. Error Handling
+**IMPLEMENTED:** `SafeFileName.validate` normalizes to NFC and rejects null/empty names, names over 255 UTF-8 bytes, traversal or separators, control and bidirectional-control characters, forbidden Windows characters and Windows device names including superscript variants. `resolveInside` chooses a lexical child of the user-selected destination directory, includes collision suffixes (with UTF-8-aware stem shortening), and counts dangling symlinks as occupied (`NOFOLLOW_LINKS`). A user-selected directory symlink may be followed deliberately.
 
-TransferException extends RuntimeException.
+**NOT IMPLEMENTED:** The receiver must still reserve/create the target without overwriting an existing entry (for example `CREATE_NEW` for a staging file and no replacement for the final destination), defend against selection-vs-creation races, reject unsafe inbound metadata before writing, and securely clean up partial transfers. A safe *path suggestion* does not itself guarantee a safe *write*. Target-directory changes and cross-filesystem rename behavior require integration tests.
 
-It supports:
-- An error message.
-- An error message with an underlying cause.
+**OPEN:** Windows long absolute paths beyond the filename component are handled by OS/JVM I/O outcomes; the 255-byte name limit is not a global path-length guarantee.
 
-The precise exception policy requires team approval.
+## 7. Crypto and integrity responsibilities — OPEN integration design
 
-## 6. Module Dependencies
+**IMPLEMENTED primitives:** AES-GCM chunk encrypt/decrypt method accepts caller-supplied `SecretKey`, `nonce`, `aad`, and bytes, using 128-bit GCM authentication tags. `SessionKey` can generate an AES-256 key; `Fingerprint` computes public-key SHA-256 digest.
 
-- UI calls TransferService.
-- TransferService coordinates Network and Crypto.
-- Contacts provides destination information.
-- TransferListener notifies UI about events.
+**NOT IMPLEMENTED:** authenticated peer handshake; exchange/derivation of common AES session keys; nonce uniqueness enforcement; AAD structure; replay protection; transfer-specific key binding; end-to-end crypto-enabled chunk transfer. **Never imply that the existence of `AesGcmChunkCipher` alone makes the transfer secure.**
 
-Concrete integration contracts remain to be approved.
+**PROPOSED:** A whole-file SHA-256 digest may provide an extra end-to-end content check, but a bare hash included in an unauthenticated offer is not an authenticity guarantee. Crypto lead must approve authentication and encryption construction before production transfers.
 
-## 7. Testing
+## 8. Callbacks, threading and error boundaries — OPEN policy
 
-Validation command:
+**IMPLEMENTED interfaces:** `TransferListener.onStatusChanged(Transfer)`, `.onProgress(Transfer)`, `.onError(Transfer, String)`; `TransferService` declares `sendFile(Path,String)`, `acceptTransfer(UUID,Path)`, `rejectTransfer(UUID)`, `cancelTransfer(UUID)`, `addListener`, `removeListener`. There is no implementation yet.
 
-mvn -B clean verify
+**PROPOSED:** Store active transfers keyed by UUID; dispatch callbacks without holding internal state locks; contain listener exceptions (one faulty UI listener must not break other listeners or network processing); define callback ordering and thread identity; UI marshals display changes onto JavaFX Application Thread with `Platform.runLater(...)`. Do not call JavaFX APIs from the network thread. Define terminal cleanup and a policy for unknown UUIDs and duplicate offers.
 
-Current result:
-18 tests passed, 0 failures, 0 errors.
+**OPEN:** Synchronous/asynchronous `sendFile` semantics; connection ownership and close policy; cancel/error propagation; retries/timeouts; progress definition (plaintext bytes, not framed/ciphertext bytes); concurrency/resource quotas; persistence failure policy.
 
-## 8. Pending Team Decisions
+## 9. Testing and CI — IMPLEMENTED baseline, not a fresh test run
 
-- Confirm TransferService method signatures.
-- Define exception and error handling rules.
-- Confirm Network and Crypto interfaces.
-- Confirm contact identification format.
-- Approve thread and callback policies.
-- Review and approve this document.
+- `pom.xml`: Java release 21, JUnit Jupiter 5, Maven Surefire; `.github/workflows/ci.yml` runs `mvn -B clean verify` on Ubuntu for pushes/PRs targeting `main` or `develop`.
+- Archive includes test sources for contact, crypto, network/codec, persistence, `SafeFileName`, `TransferStatus`, `Transfer`. It also includes new `ConnectionLimiterTest` and expanded network tests compared with previous local logs.
+- **Previously reported by user on 2026-11-19:** 183 tests, 0 failures, on their Windows checkout. **Do not interpret this as a verified count for the newer uploaded archive**; execute CI again after changes.
+- Minimum integration tests still needed: byte-exact payload round trips/malformed payloads, two-peer exchange with deterministic UUID matching, truncated chunk and excessive length rejection, out-of-order/duplicate chunks, AES-GCM tamper detection with unique nonce policy, final acceptance/ACK semantics, zero-byte files, collision/race-safe receiver, cancellation and connection timeout, persistence FK and timestamp compatibility, listener failure isolation, and multiple peer connections.
 
-## 9. Approval
+## 10. Pending decisions and change ownership (team sign-off checklist)
 
-Status: Pending team review.
+| ID | Decision needed | Owner(s) | Gate |
+|---|---|---|---|
+| D-01 | Change `TransferService.sendFile` to `Long` / `long`, unknown-contact behavior | M5 + M7 + UI | Before service implementation |
+| D-02 | `startedAt` creation-time semantics and UTC storage format; terminal timestamp | M5 + M7 | Before history writes |
+| D-03 | Ratify field-by-field payload wire specification, sizes, strict parsing | M2 + M7 | Before payload codec implementation |
+| D-04 | ACK final vs per chunk, retransmission, recovery and zero-length completion | M2 + M7 | Before integration |
+| D-05 | Secure handshake, nonce/AAD/tag layout, encryption boundary, digest authentication | Crypto + M2 + M7 | Before secure exchange |
+| D-06 | Error/reject code registry and bad-message behavior | M2 + M7 | Before wire interoperability |
+| D-07 | Callback threading, transfer lifecycle cleanup, cancellation and concurrency limits | M1 + M7 + UI | Before service implementation |
+| D-08 | Receiving-file atomic creation/rename, symlinks, partial-file cleanup | M7 | Before receiver implementation |
+| D-09 | Approve `docs/protocol.md`, `docs/decisions.md` and PR after review | Whole team | Before marking specifications approved |
 
-ELAN-6 can be completed after contracts are approved
-and merged into develop.
+## 11. Suggested PR sequence — not committed in the reviewed archive
+
+1. **Documentation PR** containing only the reviewed drafts and explicit open questions.
+2. **M5/M7 contract alignment PR** changing `contactId` signature and `startedAt` semantics only after D-01/D-02 sign-off; update unit tests and callers.
+3. **M2/M7 payload codec PR** after D-03/D-04/D-06 approval; golden byte fixtures and strict malformed payload tests.
+4. **Secure transport and reception integration PRs** after Crypto review and D-05/D-08; separate persistence, UI and full end-to-end verification.
+
+**Approval record:** pending — do not mark `ELAN-6`, M2/M7 protocol, or end-to-end file transfer complete based only on this document.
