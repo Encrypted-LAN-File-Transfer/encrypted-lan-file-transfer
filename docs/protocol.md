@@ -1,483 +1,175 @@
-# Network Communication Protocol
+# Network framing and transfer payload contract — M2 / M7
 
-**Project:** Encrypted LAN File Transfer
+**Project:** Encrypted LAN File Transfer  
+**Baseline:** uploaded `encrypted-lan-file-transfer-develop (4).zip`, reviewed 2026-11-20  
+**Status:** **DRAFT — framing is implemented; application payload layouts are proposed and require joint M2/M7/Crypto approval**  
+**Related:** `docs/decisions.md`, `MessageCodec`, `MessageType`, `PeerConnection`
 
-**Module:** M2 — Network Framing and Protocol
+> **Status markers:** **IMPLEMENTED** = present in archive; **PROPOSED** = precise candidate for future byte-compatible implementation; **OPEN** = unresolved, must not be silently assumed. This specification distinguishes transport framing from business payload encoding.
 
-**Status:** Proposed — Pending Team Approval
+## 1. Layering and responsibilities
 
-**Implementation Language:** Java 21
+```text
+TCP socket (M1 NetworkService / PeerConnection)
+  -> framing (M2 MessageCodec: TYPE | LENGTH | PAYLOAD)
+  -> application payload codec (M2/M7: NOT IMPLEMENTED)
+  -> TransferService orchestration (M7: NOT IMPLEMENTED)
+  -> Crypto/session + safe file receiver + persistence (integration pending)
+```
 
----
+M2 transport handles opaque payload bytes and never infers `transferId`, file names, chunks, encryption or transfer states. M7 must not replace M2's framing when implementing the business codec.
 
-## 1. Purpose
+## 2. Frame encoding — IMPLEMENTED
 
-This document describes the application-level communication protocol used by peers in the Encrypted LAN File Transfer project.
-
-It defines how messages are structured, encoded, transmitted, and decoded over a network connection.
-
-The protocol provides a common message format that allows the different project modules to exchange information consistently.
-
-The framing layer is responsible for:
-
-- Representing messages as sequences of bytes.
-- Identifying the type of each message.
-- Defining the length of each message payload.
-- Reconstructing complete messages from incoming byte streams.
-- Validating incoming message frames.
-
-The framing layer does not implement TCP connection management, file transfer coordination, or encryption itself.
-
----
-
-## 2. General Frame Structure
-
-The protocol uses a fixed-size header followed by a variable-size payload.
-
-Each frame consists of three fields:
-
-| Field | Size | Description |
+| Field | Width | Encoding |
 |---|---:|---|
-| TYPE | 1 byte | Identifies the message type. |
-| LENGTH | 4 bytes | Specifies the payload length in bytes. |
-| PAYLOAD | N bytes | Contains the actual message data. |
+| `TYPE` | 1 byte | Unsigned numeric type code |
+| `LENGTH` | 4 bytes | Signed 32-bit big-endian integer, payload byte count |
+| `PAYLOAD` | N bytes | Opaque bytes, **0 <= N <= 1,048,576** |
 
-### 2.1 Frame Layout
+Frame size = `5 + LENGTH` bytes (max 1,048,581). `DataOutputStream.writeInt` and `DataInputStream.readInt` provide the big-endian length field. A received negative length or length larger than 1 MiB is rejected with `IOException`.
 
-```text
-+----------------+----------------------+------------------+
-| TYPE (1 byte)  | LENGTH (4 bytes)     | PAYLOAD (N bytes)|
-+----------------+----------------------+------------------+
-```
-
-The header has a fixed size of 5 bytes.
-
-The total frame size is:
-
-```text
-FRAME SIZE = 5 + PAYLOAD LENGTH
-```
-
-### 2.2 Field Description
-
-**TYPE**
-
-A one-byte numeric identifier representing the message type.
-
-**LENGTH**
-
-A four-byte integer specifying the exact number of bytes in the payload.
-
-The value is encoded using Big-Endian byte order.
-
-Negative values are rejected by the current implementation.
-
-**PAYLOAD**
-
-A variable-length sequence of bytes containing the message data.
-
-The framing layer treats the payload as opaque binary data. Its internal structure is defined by the corresponding application-level message contract.
-
-### 2.3 Frame Interpretation
-
-The receiver processes each frame in the following order:
-
-1. Read one byte to identify the message type.
-2. Read four bytes to determine the payload length.
-3. Validate the message type and payload length.
-4. Read exactly the specified number of payload bytes.
-5. Reconstruct the corresponding Message object.
-
-The LENGTH field allows the receiver to determine where the current frame ends and where the next frame begins.
-
-### 2.4 Example
-
-A TRANSFER_ACCEPT message with a three-byte payload:
-
-```text
-02 00 00 00 03 0A 14 1E
-```
-
-| Bytes | Meaning |
-|---|---|
-| `02` | TRANSFER_ACCEPT |
-| `00 00 00 03` | Payload length: 3 bytes |
-| `0A 14 1E` | Payload data |
-
----
-
-## 3. Message Type Definitions
-
-Each message contains a one-byte TYPE field identifying its purpose.
-
-The current implementation defines the following message types:
-
-| Code | Message Type | Description |
+| Code | `MessageType` constant | Implemented |
 |---:|---|---|
-| 1 | TRANSFER_OFFER | Proposes a file transfer. |
-| 2 | TRANSFER_ACCEPT | Accepts a transfer offer. |
-| 3 | TRANSFER_REJECT | Rejects a transfer offer. |
-| 4 | FILE_CHUNK | Carries a portion of file data. |
-| 5 | TRANSFER_COMPLETE | Indicates that a file transfer has completed. |
-| 6 | TRANSFER_ACK | Acknowledges the reception of a message or transfer data. |
-| 7 | TRANSFER_ERROR | Indicates that a transfer-related error occurred. |
+| 1 | `TRANSFER_OFFER` | yes |
+| 2 | `TRANSFER_ACCEPT` | yes |
+| 3 | `TRANSFER_REJECT` | yes |
+| 4 | `FILE_CHUNK` | yes |
+| 5 | `TRANSFER_COMPLETE` | yes |
+| 6 | `TRANSFER_ACK` | yes |
+| 7 | `TRANSFER_ERROR` | yes |
 
-### 3.1 Numeric Code Assignment
+Numeric codes are explicit enum values, not ordinals. Existing assignments must not change without a protocol versioning/compatibility decision.
 
-Each message type is associated with an explicitly assigned numeric code.
+### 2.1 Decode/EOF/error behavior — IMPLEMENTED
 
-These codes are defined in the `MessageType` Java enum.
+1. Read TYPE (if EOF *before TYPE*, return `null`).
+2. Reject unknown TYPE with `IOException`.
+3. Read four-byte LENGTH (incomplete header raises `EOFException`/`IOException`).
+4. Reject invalid LENGTH; read exactly LENGTH bytes with `readFully` (truncation raises `EOFException`).
+5. Create a `Message` with defensive payload copying. `MessageCodec.write()` flushes but does not close caller streams.
 
-The protocol uses explicit numeric assignments instead of enum ordinal positions.
+`PeerConnection.receive()` returns a message, returns `null` on clean EOF and closes the connection, or throws `NetworkException` with the I/O cause. A socket read timeout triggers `NetworkException`, but does not automatically imply peer disconnection in current `PeerConnection` logic. Concurrent send is synchronized with a dedicated lock; only one receiver per peer connection at a time. `NetworkServiceImp` currently enforces 10 peer connections across inbound/outbound, 5 s outbound connect timeout and 30 s outbound read timeout.
 
-This ensures that message identifiers remain stable even if the order of enum declarations changes.
+### 2.2 Framing examples — IMPLEMENTED encoding
 
-### 3.2 Message Type Validation
+`TRANSFER_ACCEPT`, **opaque three-byte example payload** `0A 14 1E` (illustrative only, **not** a valid UUID-bearing business ACCEPT under §8):
 
-When decoding an incoming frame, the receiver must validate the TYPE field.
-
-If the received numeric code does not correspond to a defined message type, the frame is rejected.
-
-The current `MessageCodec` implementation raises an `IOException` for an unknown message type.
-
-### 3.3 Compatibility Rule
-
-Existing message type codes must not be reassigned to different meanings.
-
-Any future addition or modification of message types must be documented and agreed upon by the project team to maintain compatibility between peers.
-
----
-
-## 4. Payload Length Encoding
-
-The LENGTH field occupies four bytes and specifies the exact payload size in bytes.
-
-### 4.1 Byte Order
-
-The protocol uses Big-Endian byte order for the four-byte LENGTH field.
-
-In Big-Endian representation, the most significant byte is transmitted first.
-
-Examples:
-
-| Decimal Value | Big-Endian Representation |
-|---:|---|
-| 1 | `00 00 00 01` |
-| 3 | `00 00 00 03` |
-| 256 | `00 00 01 00` |
-| 1024 | `00 00 04 00` |
-| 65536 | `00 01 00 00` |
-
-### 4.2 Java Implementation
-
-The current implementation uses Java's `DataOutputStream.writeInt()` to encode the payload length.
-
-The corresponding decoding operation uses `DataInputStream.readInt()`.
-
-Both methods use Big-Endian byte order, ensuring consistent interpretation of the LENGTH field.
-
-### 4.3 Length Interpretation
-
-The LENGTH field represents the number of payload bytes only.
-
-It does not include the TYPE field or the four-byte LENGTH field itself.
-
-For example, a payload containing three bytes has a LENGTH value of `3`, regardless of the five-byte header size.
-
----
-
-## 5. Validation Rules and Error Handling
-
-The receiver must validate incoming frames before constructing a Message object.
-
-The current MessageCodec implementation applies the following validation rules.
-
-### 5.1 Message Type Validation
-
-The TYPE field must correspond to a defined message type.
-
-If the received code is unknown, the codec raises an `IOException`.
-
-### 5.2 Payload Length Validation
-
-The payload length must satisfy the following conditions:
-
-- It must not be negative.
-- It must not exceed the configured maximum payload size.
-
-The current implementation defines:
-
-```java
-private static final int MAX_PAYLOAD_SIZE = 1024 * 1024;
-```
-
-This corresponds to 1 MiB (1,048,576 bytes).
-
-The current accepted payload length range is therefore:
-
-```text
-0 <= PAYLOAD LENGTH <= 1,048,576 bytes
-```
-
-A negative length or a length exceeding the maximum causes an `IOException`.
-
-**Note:** The 1 MiB limit reflects the current implementation and remains subject to team approval.
-
-### 5.3 Incomplete Frames
-
-The receiver must obtain the complete frame before returning a Message object.
-
-The following situations are handled:
-
-| Situation | Current behavior |
-|---|---|
-| Unknown message type | IOException |
-| Negative payload length | IOException |
-| Payload length exceeding the maximum | IOException |
-| Incomplete length field | IOException (EOFException) |
-| Incomplete payload | IOException (EOFException) |
-| Complete valid frame | Message object returned |
-
-The implementation uses `DataInputStream.readFully()` to ensure that the entire payload is read.
-
-If the stream ends before all payload bytes are received, an exception is raised.
-
-### 5.4 Null Arguments
-
-The current MessageCodec implementation rejects null input and output streams, as well as null messages passed to its write method, using `IllegalArgumentException`.
-
-The Message constructor rejects null message types and payloads using `NullPointerException`.
-
----
-
-## 6. End-of-Stream Behavior
-
-The protocol distinguishes between a clean end-of-stream and an incomplete frame.
-
-### 6.1 Clean End-of-Stream
-
-If the input stream reaches its end before the first byte of a new frame is read, the codec returns `null`.
-
-This indicates that no new message is available because the stream has ended.
-
-### 6.2 Incomplete Frame
-
-If the stream ends after the beginning of a frame but before the complete header or payload has been read, the codec raises an `IOException`.
-
-This prevents incomplete data from being interpreted as a valid message.
-
-### 6.3 PeerConnection Behavior
-
-The current `PeerConnection.receive()` method delegates message decoding to `MessageCodec`.
-
-Its behavior is:
-
-- Returns a Message when a complete frame is received.
-- Returns `null` when the peer closes the connection cleanly before a new frame begins.
-- Throws a `NetworkException` when an I/O error or incomplete frame occurs.
-
-The `NetworkException` preserves the original IOException as its cause.
-
----
-
-## 7. Maximum Payload Size
-
-The current implementation limits the payload size to 1 MiB.
-
-```text
-MAX_PAYLOAD_SIZE = 1,048,576 bytes
-```
-
-This limit helps prevent excessively large payload allocations during frame decoding.
-
-The maximum complete frame size under the current implementation is:
-
-```text
-5 bytes header + 1,048,576 bytes payload
-
-= 1,048,581 bytes
-```
-
-The maximum payload size is an implementation-level constraint and remains subject to team approval.
-
-Any modification must be reflected in the codec implementation and this document.
-
----
-
-## 8. Frame Examples
-
-This section provides examples of complete frames using the current message type assignments.
-
-### 8.1 TRANSFER_ACCEPT
-
-Message type: `TRANSFER_ACCEPT` (code 2)
-
-Payload:
-
-```text
-0A 14 1E
-```
-
-Encoded frame:
-
-```text
+```hex
 02 00 00 00 03 0A 14 1E
 ```
 
-Explanation:
+`TRANSFER_OFFER`, empty framing payload (valid at M2 framing layer, **invalid** under the proposed business contract):
 
-- `02`: Message type.
-- `00 00 00 03`: Payload length (3 bytes).
-- `0A 14 1E`: Payload.
-
-Total frame size: 8 bytes.
-
-### 8.2 TRANSFER_OFFER with an Empty Payload
-
-Message type: `TRANSFER_OFFER` (code 1)
-
-Payload length: 0 bytes.
-
-Encoded frame:
-
-```text
+```hex
 01 00 00 00 00
 ```
 
-Explanation:
+`FILE_CHUNK`, opaque four-byte example payload `ABCD` (illustrative only, **not** a valid business chunk under §8):
 
-- `01`: Message type.
-- `00 00 00 00`: Payload length (0 bytes).
-- No payload bytes follow.
-
-Total frame size: 5 bytes.
-
-### 8.3 FILE_CHUNK
-
-Message type: `FILE_CHUNK` (code 4)
-
-Payload:
-
-```text
-41 42 43 44
-```
-
-Encoded frame:
-
-```text
+```hex
 04 00 00 00 04 41 42 43 44
 ```
 
-Explanation:
+## 3. Why a separate business-payload contract is required
 
-- `04`: Message type.
-- `00 00 00 04`: Payload length (4 bytes).
-- `41 42 43 44`: Payload data.
+**IMPLEMENTED:** `Message.getType()` and `getPayload()` expose type and opaque bytes. **NOT IMPLEMENTED:** any class serializing offer/accept/reject/chunk/complete/ack/error metadata. Framing examples cannot be consumed as transfer messages without the agreed business structure and validation.
 
-Total frame size: 9 bytes.
+## 4. Common primitive encodings — PROPOSED
 
-These examples demonstrate the framing format only. They do not define the internal structure of transfer payloads.
+All fields are in the exact listed order, with **no padding, trailing optional fields, platform-dependent encoding or implicit Java object serialization**.
 
----
+| Type | Size | Proposed wire representation |
+|---|---:|---|
+| `UUID` | 16 | `writeLong(uuid.getMostSignificantBits()); writeLong(uuid.getLeastSignificantBits())`, each big-endian |
+| `int32` | 4 | `writeInt` / `readInt`, big-endian signed |
+| `int64` | 8 | `writeLong` / `readLong`, big-endian signed |
+| `utf8` | 4 + L | `writeInt(L)` followed by exactly L **standard UTF-8 bytes**, `L >= 0` |
+| `bytes` (remainder) | remaining | Exact remaining message bytes; no implicit length prefix unless specified |
 
-## 9. Implementation Mapping
+**Do not use `writeUTF()`/`readUTF()`**: they use modified UTF-8 and a 2-byte unsigned length, not standard UTF-8 with 4-byte length. Decode UTF-8 with a strict decoder rejecting malformed/unmappable sequences; avoid replacement characters. Reject unexpected trailing bytes and invalid size ranges. UUIDs are parsed as two longs, not UUID strings. All byte size constraints apply to encoded bytes, not Unicode character counts.
 
-The framing protocol is implemented through the following Java classes.
+## 5. Transfer metadata and safety invariants — PROPOSED
 
-| Class | Responsibility |
-|---|---|
-| `Message` | Represents a message using its type and binary payload. |
-| `MessageType` | Defines message types and their numeric identifiers. |
-| `MessageCodec` | Encodes messages into byte streams and decodes incoming frames. |
-| `PeerConnection` | Uses a Socket and MessageCodec to send and receive complete messages. |
-| `NetworkException` | Represents failures reported by the network layer. |
+- `transferId`: per-transfer UUID generated by sender and reused unchanged by receiver (`Transfer.incoming` already supports this).
+- `fileName`: the base name only, NFC-normalized, **1..255 UTF-8 bytes**, satisfying `SafeFileName.validate()`; never a remote path; no separators, controls, bidi control characters or reserved device names.
+- `fileSize`: nonnegative signed `int64`, maximum `Long.MAX_VALUE` in model; storage availability/policy limits separately defined.
+- `chunkSize`: positive signed `int32`; first-version default/proposal = **65,536 plaintext bytes (64 KiB)**, not a frame limit.
+- `chunkIndex`: nonnegative signed `int32`, zero-based. **OPEN:** For very large files, int indices impose a maximum possible number of chunks; define an explicit `fileSize/chunkSize` bound or use int64 before approval.
+- `chunkData`: exact bytes in this message; size and sequencing must be validated against offered chunk size, file size and the chosen encryption format.
+- File progress counts **plaintext file bytes**, not ciphertext tags, headers or resends (**PROPOSED**, not currently enforced in `Transfer`).
 
-### 9.1 Message
+## 6. Proposed business payloads — DRAFT, NOT IMPLEMENTED
 
-The `Message` class stores:
+This table is a **candidate specification** based on the M2/M7 team messages; its fields are not implemented or approved.
 
-- A MessageType identifying the message.
-- A byte array containing its payload.
+| Type | Fields in wire order | Minimum bytes before variable fields | Validation / outstanding issue |
+|---|---|---:|---|
+| `TRANSFER_OFFER` | `UUID transferId`, `utf8 fileName`, `int64 fileSize`, `int32 chunkSize` | 32 + name bytes | Verify fileName, fileSize and chunkSize; SHA-256 field **OPEN**, not included yet |
+| `TRANSFER_ACCEPT` | `UUID transferId` | 16 | Exactly 16 bytes; only for existing pending offer |
+| `TRANSFER_REJECT` | `UUID transferId`, `int32 reasonCode` | 20 | Code registry **OPEN** |
+| `FILE_CHUNK` | `UUID transferId`, `int32 chunkIndex`, `bytes chunkData` | 20 | Rest-of-payload is chunk data; plaintext vs encrypted format **OPEN** |
+| `TRANSFER_COMPLETE` | `UUID transferId` | 16 | Means sender finished sending, **not** proof of receiver success |
+| `TRANSFER_ACK` | **Option A:** `UUID transferId`; **Option B:** UUID + `int32 chunkIndex` | 16 or 20 | **OPEN — one format must be selected before implementation** |
+| `TRANSFER_ERROR` | `UUID transferId`, `int32 errorCode`, `utf8 message` | 24 + message bytes | Code registry, max message bytes, disclosure/privacy **OPEN** |
 
-It creates defensive copies of the payload during construction and retrieval to prevent external modifications to its internal data.
+For a `utf8` field, a zero-byte string is permitted by the primitive encoding but **invalid for `fileName`**. UTF-8 payload length checking must happen **before allocating an attacker-controlled byte array**. Apply an explicit limit (255 bytes for fileName; separate proposed upper bound for error text, pending approval).
 
-### 9.2 MessageType
+### 6.1 Payload sizes — PROPOSED example, no encryption assumed
 
-The `MessageType` enum defines the supported message types and their explicit numeric codes.
+With an unencrypted `FILE_CHUNK` of 64 KiB of file bytes: `16 (UUID) + 4 (chunkIndex) + 65,536 (data) = 65,556 bytes` of payload. Add 5-byte framing header to get **65,561 bytes** on TCP. This is below M2's 1 MiB payload limit. **Encrypted chunk overhead is not specified and must not be guessed as part of this format.**
 
-It provides the `fromCode(int code)` method to retrieve a message type from its numeric identifier.
+### 6.2 Zero-byte files — OPEN completion policy
 
-### 9.3 MessageCodec
+A zero-length file is valid in `Transfer`. It has no data chunks. Specify whether it is completed by `TRANSFER_COMPLETE` then final `TRANSFER_ACK`, with a verified empty-file digest if hashes are adopted; never require `addBytes(0)` because the method intentionally rejects nonpositive updates.
 
-The `MessageCodec` class is responsible for:
+## 7. ACK and completion semantics — OPEN
 
-- Writing complete frames to an OutputStream.
-- Reading complete frames from an InputStream.
-- Validating message types.
-- Validating payload lengths.
-- Handling incomplete frames.
-- Applying the configured maximum payload size.
+Two mutually incompatible candidates were discussed:
 
-The codec flushes the output stream after writing a complete frame.
+- **A — Final ACK (recommended for simpler first version):** sender sends offered chunks then `TRANSFER_COMPLETE`; receiver validates counts, integrity and safe persistence, then replies `TRANSFER_ACK(transferId)`; sender marks completed only on authenticated confirmation according to agreed lifecycle policy.
+- **B — Per-chunk ACK:** receiver acknowledges each chunk via `TRANSFER_ACK(transferId, chunkIndex)` and still needs a defined final completion signal/ACK rule.
 
-It does not close the streams provided by its callers.
+The word “recommended” is not team approval. Define ACK behavior on reject/cancel/error, whether messages can be reordered/duplicated, timeout policy, connection loss recovery, and whether retries/resume are supported. **Do not ship a codec that accepts either format implicitly**; pin one grammar and test it.
 
-### 9.4 PeerConnection
+## 8. SHA-256 and encryption integration — OPEN / SECURITY BLOCKER
 
-The `PeerConnection` class represents a communication connection with another peer.
+`Fingerprint` currently calculates SHA-256 for **public keys**, not files. No whole-file digest or file-digest field is in the implemented protocol. If file SHA-256 is adopted, specify where the 32 digest bytes are conveyed, whether they are authenticated, and when verification occurs before final ACK. A plain attacker-controlled hash offers no strong authenticity by itself.
 
-It uses a Socket and MessageCodec to provide:
+`AesGcmChunkCipher` offers AES-GCM chunk primitives with caller-supplied key, nonce, AAD and returns ciphertext with GCM tag. The archive does **not** define secure peer identity authentication, key exchange, session key derivation, per-chunk nonce uniqueness, AAD or replay defense. The `FILE_CHUNK` bytes must not be declared encrypted until Crypto/M2/M7 document and test the complete layout.
 
-- `send(Message message)`
-- `receive()`
-- `close()`
+**Security requirement before integration:** Crypto owner must sign off on key/session establishment, unique nonces for every encryption under one key, binding at least transfer ID and chunk index to authenticated data, and handling authentication failures. Do not transmit raw secret keys or reuse a nonce under a key.
 
-I/O failures are wrapped in `NetworkException`.
+## 9. Receiving and persistence — OPEN / integration tasks
 
-The `send()` method is synchronized to prevent concurrent writes from interleaving frame bytes.
+Receiver must validate remote metadata with `SafeFileName`, resolve locally within user-selected folder, avoid overwrite even with concurrent arrivals, and ensure partially received files are not treated as complete. `SafeFileName.resolveInside` chooses a candidate but **does not create it**. Final destination reservation/move must not silently replace existing files. Broken symlinks are considered occupied.
 
-Only one thread should call `receive()` at a time on a given PeerConnection.
+SQLite v1 `transfer_records` stores UUID as TEXT, contact FK as nullable INTEGER, `file_size`, `bytes_done`, direction and status, mandatory `started_at` TEXT and optional `completed_at` TEXT. **Implementation discrepancy:** current `Transfer.startedAt` is null until `IN_PROGRESS`, while M5 proposed it should mean creation time in `PENDING`. Change model or write policy only after joint approval; proposed datetime storage format is ISO-8601 UTC.
 
----
+Current public `TransferService.sendFile(Path,String)` conflicts with numeric `Long contactId` in `Transfer`, `Contact.id` and SQLite. M5 proposes numeric ID, but **the interface has not been updated** in this archive.
 
-## 10. Payload Format and Module Responsibilities
+## 10. Parser and state-machine obligations — PROPOSED tests
 
-The framing layer transports payloads as byte arrays.
+For each message type, test exact byte encoding, decoding, rejected truncation, oversized and negative declared lengths, unknown type, unknown UUID, malformed UTF-8, invalid code, trailing bytes, forbidden filename, oversized chunk, negative indices and lengths, duplicate/late messages, status transition guards and concurrent handling. A bad business payload should cause a defined transfer/protocol error, not a raw memory allocation or file write.
 
-It does not define the internal serialization format of each message payload.
+- Never trust remote `fileSize`, filename, `chunkIndex`, `reasonCode`, `errorCode`, digest or arbitrary message text.
+- Validate before state changes, file creation, and allocations.
+- Separate transport `IOException` / `NetworkException` from `TransferException` / Crypto failure; error mapping to the wire still needs approval.
+- Ensure two-peer golden-byte fixtures and Java 21 test suite pass on Windows and Ubuntu CI.
 
-For example, the payload of a TRANSFER_OFFER may contain transfer metadata, while the payload of a FILE_CHUNK contains file data.
+## 11. Team decisions to sign off before implementation
 
-The precise payload structures must be defined and agreed upon by the modules responsible for transfer coordination and application-level message handling.
+| Decision | Owner(s) | Status |
+|---|---|---|
+| Fixed 16-byte UUID and big-endian numeric business fields | M2 + M7 | Proposed |
+| Standard UTF-8 int32 length + bytes, strict decoder | M2 + M7 | Proposed |
+| Offer, accept, reject, chunk, complete, error field order (§6) | M2 + M7 | Proposed |
+| 64 KiB plaintext chunk target and maximum permissible file/chunk count | M2 + M7 | Proposed / open limits |
+| ACK final versus per chunk; final success criterion | M2 + M7 | **Open** |
+| Numeric `reasonCode` / `errorCode` registry and message length | M2 + M7 | **Open** |
+| File SHA-256 inclusion and authentication | Crypto + M7 | **Open** |
+| AES-GCM session establishment, nonce/AAD and ciphertext payload | Crypto + M2 + M7 | **Open (security blocker)** |
+| `contactId` API type and `startedAt` semantics | M5 + M7 + UI | Proposed / existing mismatch |
+| Wire compatibility/versioning and interoperability fixtures | All | **Open** |
 
-The framing layer is independent of the internal payload representation, provided that the payload is supplied as a byte array and respects the maximum size constraint.
-
----
-
-## 11. Compatibility and Future Changes
-
-To maintain compatibility between communicating peers:
-
-- Existing message type codes must remain stable.
-- The frame structure must remain consistent between peers.
-- The LENGTH field must continue to use Big-Endian byte order.
-- Payload length validation must be consistent.
-- Any protocol modification must be documented and communicated to the affected modules.
-
-New message types or changes to the framing structure require team review and approval.
-
----
-
-## 12. Pending Team Approval
-
-The following items require confirmation by the project team:
-
-- Approval of the general frame structure.
-- Approval of the seven message type codes.
-- Approval of the Big-Endian length encoding.
-- Confirmation of the maximum payload size (currently 1 MiB).
-- Confirmation of the clean end-of-stream behavior.
-- Agreement on the internal payload formats with the relevant modules.
-- Review and approval of this document.
-
-**Current Status:** Proposed — Pending Team Approval.
+**Approval record:** pending. No encoded M2/M7 application payload can be called wire-compatible or production-secure before the above decisions and implementation/tests are completed.
