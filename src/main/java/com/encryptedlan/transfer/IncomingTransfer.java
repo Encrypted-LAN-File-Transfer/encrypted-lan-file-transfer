@@ -8,6 +8,7 @@ public final class IncomingTransfer implements AutoCloseable {
 
     private final Transfer transfer;
     private final IncomingFileWriter writer;
+    private long nextChunkIndex;
 
     public IncomingTransfer(Transfer transfer, Path destinationFolder)
             throws IOException {
@@ -31,17 +32,23 @@ public final class IncomingTransfer implements AutoCloseable {
         transfer.moveTo(TransferStatus.IN_PROGRESS);
     }
 
-    public synchronized void receiveChunk(byte[] chunk) throws IOException {
+    public synchronized void receiveChunk(int chunkIndex, byte[] chunk)
+            throws IOException {
         requireInProgress();
         Objects.requireNonNull(chunk, "chunk");
 
         try {
+            if (chunkIndex != nextChunkIndex) {
+                throw new IOException(
+                        "Expected chunk " + nextChunkIndex + " but received " + chunkIndex);
+            }
             if (chunk.length == 0) {
                 throw new IOException("Received an empty chunk");
             }
 
             writer.write(chunk);
             transfer.addBytes(chunk.length);
+            nextChunkIndex++;
         } catch (IOException e) {
             fail(e);
             throw e;
