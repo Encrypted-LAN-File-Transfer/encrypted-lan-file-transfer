@@ -1,0 +1,94 @@
+package com.encryptedlan.transfer;
+
+import java.io.IOException;
+import java.nio.file.Path;
+import java.util.Objects;
+
+public final class IncomingTransfer implements AutoCloseable {
+
+    private final Transfer transfer;
+    private final IncomingFileWriter writer;
+
+    public IncomingTransfer(Transfer transfer, Path destinationFolder)
+            throws IOException {
+        this.transfer = Objects.requireNonNull(transfer, "transfer");
+
+        if (transfer.getDirection() != Direction.RECEIVE
+                || transfer.getStatus() != TransferStatus.AWAITING_ACCEPT
+                || transfer.getBytesDone() != 0) {
+            throw new IllegalArgumentException(
+                    "Expected a new incoming transfer awaiting acceptance");
+        }
+
+        try {
+            writer = new IncomingFileWriter(
+                    destinationFolder, transfer.getFileName(), transfer.getTotalBytes());
+        } catch (IOException e) {
+            transfer.moveTo(TransferStatus.FAILED);
+            throw e;
+        }
+
+        transfer.moveTo(TransferStatus.IN_PROGRESS);
+    }
+
+    public synchronized void receiveChunk(byte[] chunk) throws IOException {
+        requireInProgress();
+        Objects.requireNonNull(chunk, "chunk");
+
+        try {
+            if (chunk.length == 0) {
+                throw new IOException("Received an empty chunk");
+            }
+
+            writer.write(chunk);
+            transfer.addBytes(chunk.length);
+        } catch (IOException e) {
+            fail(e);
+            throw e;
+        }
+    }
+
+    public synchronized Path finish() throws IOException {
+        requireInProgress();
+
+        Path receivedFile;
+        try {
+            receivedFile = writer.finish();
+        } catch (IOException e) {
+            fail(e);
+            throw e;
+        }
+
+        transfer.moveTo(TransferStatus.COMPLETED);
+        return receivedFile;
+    }
+
+    public synchronized void cancel() throws IOException {
+        requireInProgress();
+        transfer.moveTo(TransferStatus.CANCELLED);
+        writer.close();
+    }
+
+    @Override
+    public synchronized void close() throws IOException {
+        if (transfer.getStatus() == TransferStatus.IN_PROGRESS) {
+            transfer.moveTo(TransferStatus.FAILED);
+        }
+        writer.close();
+    }
+
+    private void requireInProgress() {
+        if (transfer.getStatus() != TransferStatus.IN_PROGRESS) {
+            throw new IllegalStateException("Incoming transfer is not in progress");
+        }
+    }
+
+    private void fail(IOException failure) {
+        transfer.moveTo(TransferStatus.FAILED);
+        try {
+            writer.close();
+        } catch (IOException cleanupError) {
+            failure.addSuppressed(cleanupError);
+        }
+    }
+}
