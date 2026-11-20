@@ -71,20 +71,24 @@ class TransferTest {
     }
 
     @Test
-    void startedAtIsSetWhenInProgressBegins() {
-        Transfer transfer = new Transfer("a.txt", Direction.SEND, 10);
-        transfer.moveTo(TransferStatus.AWAITING_ACCEPT);
-        assertNull(transfer.getStartedAt());
-        Instant before = Instant.now();
-        transfer.moveTo(TransferStatus.IN_PROGRESS);
-        Instant after = Instant.now();
-        assertNotNull(transfer.getStartedAt());
-        assertFalse(transfer.getStartedAt().isBefore(before));
-        assertFalse(transfer.getStartedAt().isAfter(after));
-        Instant started = transfer.getStartedAt();
-        transfer.moveTo(TransferStatus.COMPLETED);
-        assertEquals(started, transfer.getStartedAt());
-    }
+void startedAtIsSetWhenInProgressBegins() {
+    Transfer transfer = new Transfer("a.txt", Direction.SEND, 10);
+    transfer.moveTo(TransferStatus.AWAITING_ACCEPT);
+    assertNull(transfer.getStartedAt());
+
+    Instant before = Instant.now();
+    transfer.moveTo(TransferStatus.IN_PROGRESS);
+    Instant after = Instant.now();
+
+    assertNotNull(transfer.getStartedAt());
+    assertFalse(transfer.getStartedAt().isBefore(before));
+    assertFalse(transfer.getStartedAt().isAfter(after));
+
+    Instant started = transfer.getStartedAt();
+    transfer.addBytes(10);
+    transfer.moveTo(TransferStatus.COMPLETED);
+    assertEquals(started, transfer.getStartedAt());
+}
 
     @Test
     void rejectsInvalidProgressWithoutChangingCounter() {
@@ -164,4 +168,31 @@ class TransferTest {
             pool.shutdownNow();
         }
     }
+    @Test
+void cannotCompleteAnIncompleteTransfer() {
+    Transfer transfer = new Transfer("a.txt", Direction.RECEIVE, 5);
+    transfer.moveTo(TransferStatus.AWAITING_ACCEPT);
+    transfer.moveTo(TransferStatus.IN_PROGRESS);
+    transfer.addBytes(4);
+
+    assertThrows(IllegalStateException.class,
+            () -> transfer.moveTo(TransferStatus.COMPLETED));
+
+    assertEquals(TransferStatus.IN_PROGRESS, transfer.getStatus());
+    assertEquals(4, transfer.getBytesDone());
+}
+
+@Test
+void cannotAddBytesAfterCancellation() {
+    Transfer transfer = new Transfer("a.txt", Direction.RECEIVE, 5);
+    transfer.moveTo(TransferStatus.AWAITING_ACCEPT);
+    transfer.moveTo(TransferStatus.IN_PROGRESS);
+    transfer.addBytes(1);
+    transfer.moveTo(TransferStatus.CANCELLED);
+
+    assertThrows(IllegalStateException.class, () -> transfer.addBytes(1));
+
+    assertEquals(TransferStatus.CANCELLED, transfer.getStatus());
+    assertEquals(1, transfer.getBytesDone());
+}
 }
