@@ -1,5 +1,7 @@
 package com.encryptedlan.contact;
 
+import com.encryptedlan.crypto.Fingerprint;
+import com.encryptedlan.crypto.CryptoException;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -7,12 +9,10 @@ import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
 import java.security.KeyPairGenerator;
-import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.PublicKey;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.Base64;
-import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -48,15 +48,34 @@ public class InMemoryContactService implements ContactService {
     @Override
     public synchronized Contact add(String alias, PublicKey key, String host, int port) {
         validate(alias, host, port);
+
         if (key == null) {
             throw new ContactException("La clé publique est obligatoire.");
         }
-        String fingerprint = fingerprintOf(key);
-        if (findByFingerprint(fingerprint).isPresent()) {
-            throw new ContactException("Ce contact existe déjà (même clé publique).");
+
+        String fingerprint;
+        try {
+            fingerprint = Fingerprint.of(key);
+        } catch (CryptoException e) {
+            throw new ContactException(
+                    "Impossible de calculer l'empreinte de la clé publique.", e);
         }
-        Contact contact = new Contact(nextId++, alias.trim(), key, fingerprint, host.trim(), port);
+
+        if (findByFingerprint(fingerprint).isPresent()) {
+            throw new ContactException(
+                    "Un contact avec cette clé publique existe déjà.");
+        }
+
+        Contact contact = new Contact(
+                nextId++,
+                alias.trim(),
+                key,
+                fingerprint,
+                host.trim(),
+                port);
+
         contacts.put(contact.id(), contact);
+
         return contact;
     }
 
@@ -129,13 +148,4 @@ public class InMemoryContactService implements ContactService {
         }
     }
 
-    /** Provisoire : à remplacer par la classe Fingerprint de M3. */
-    private static String fingerprintOf(PublicKey key) {
-        try {
-            byte[] hash = MessageDigest.getInstance("SHA-256").digest(key.getEncoded());
-            return HexFormat.of().formatHex(hash);
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException("SHA-256 indisponible", e);
-        }
-    }
 }
