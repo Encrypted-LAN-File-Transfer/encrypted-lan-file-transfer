@@ -1,5 +1,6 @@
 package com.encryptedlan.ui;
 
+import com.encryptedlan.config.AppConfig;
 import com.encryptedlan.contact.Contact;
 import com.encryptedlan.contact.ContactService;
 import com.encryptedlan.contact.ContactServiceImpl;
@@ -7,12 +8,14 @@ import com.encryptedlan.persistence.ContactRepository;
 import com.encryptedlan.persistence.Database;
 import java.nio.file.Path;
 import java.sql.SQLException;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 import javafx.stage.FileChooser;
 import javafx.scene.control.ListCell;
 import javafx.util.StringConverter;
 // -------
 import javafx.animation.Animation;
-import javafx.animation.FadeTransition;
 import javafx.animation.KeyFrame;
 import javafx.animation.Timeline;
 import javafx.application.Application;
@@ -87,6 +90,9 @@ import java.util.function.Supplier;
  * with proportional column widths.
  */
 public class MainApp extends Application {
+
+    private static final Logger LOGGER = Logger.getLogger(MainApp.class.getName());
+    private AppConfig config;
 
     // ------------------------------------------------------------------ model
     enum Direction {
@@ -203,10 +209,20 @@ public class MainApp extends Application {
     public void start(Stage primaryStage) {
         this.stage = primaryStage;
 
+        config = AppConfig.load();
+
+        // Configuration provisoire des logs (M5-13).
+        Logger rootLogger = Logger.getLogger("");
+        rootLogger.setLevel(config.getLogLevel());
+        for (Handler handler : rootLogger.getHandlers()) {
+            handler.setLevel(config.getLogLevel());
+        }
+        LOGGER.info("Application starting.");
+
         // 1. Initialiser la base de données SQLite
         try {
             Database database = new Database(
-                    Path.of("data", "encrypted-lan.db"));
+                    config.getDatabasePath());
 
             database.initialize();
 
@@ -218,8 +234,10 @@ public class MainApp extends Application {
 
             // 4. Charger les contacts depuis SQLite
             contacts.setAll(contactService.list());
+            LOGGER.info("Database initialized successfully.");
 
         } catch (SQLException e) {
+            LOGGER.log(Level.SEVERE, "Unable to initialize the database.", e);
             throw new IllegalStateException(
                     "Impossible d'initialiser la base de données", e);
         }
@@ -241,6 +259,7 @@ public class MainApp extends Application {
         stage.show();
 
         navButtons.get("send").setSelected(true);
+        LOGGER.info("Application started successfully.");
     }
 
     private void addCss(Scene scene) {
@@ -269,14 +288,9 @@ public class MainApp extends Application {
         Region spacer = new Region();
         HBox.setHgrow(spacer, Priority.ALWAYS);
 
-        Circle dot = new Circle(4, Color.web("#34d399"));
-        FadeTransition pulse = new FadeTransition(Duration.seconds(1), dot);
-        pulse.setFromValue(1.0);
-        pulse.setToValue(0.35);
-        pulse.setCycleCount(Animation.INDEFINITE);
-        pulse.setAutoReverse(true);
-        pulse.play();
-        HBox socket = pill(dot, lbl("Socket:", "muted", "small"), lbl("0.0.0.0:8080", "mono", "text-slate", "small"));
+        Circle dot = new Circle(4, Color.web("#94a3b8"));
+        HBox socket = pill(dot, lbl("Configured port:", "muted", "small"),
+                lbl(String.valueOf(config.getNetworkPort()), "mono", "text-slate", "small"));
 
         Label fpValue = lbl("SHA256:7f4a...9b12", "mono", "text-indigo", "small");
         fpValue.setStyle("-fx-font-weight: bold;");
@@ -339,8 +353,8 @@ public class MainApp extends Application {
                 kvRow("Cipher Suite:", "AES-256-GCM", "text-emerald"),
                 kvRow("Key Wrapping:", "RSA-OAEP 3072", "text-indigo"),
                 kvRow("Auth Signature:", "SHA256withRSA", "text-cyan"));
-        Circle ok = new Circle(3, Color.web("#10b981"));
-        HBox listener = new HBox(6, ok, lbl("Peer listener operational", "text-soft", "tiny"));
+        Circle ok = new Circle(3, Color.web("#94a3b8"));
+        HBox listener = new HBox(6, ok, lbl("Peer listener not started", "text-soft", "tiny"));
         listener.setAlignment(Pos.CENTER_LEFT);
         listener.getStyleClass().add("divider");
         security.getChildren().add(listener);
@@ -1258,7 +1272,7 @@ public class MainApp extends Application {
         HBox.setHgrow(sp, Priority.ALWAYS);
         bar.getChildren().addAll(pool,
                 lbl("|", "muted", "small"),
-                lbl("DB: SQLite transfer_app.db", "text-soft", "small"),
+                lbl("DB: SQLite " + config.getDatabasePath().getFileName(), "text-soft", "small"),
                 sp,
                 lbl("UI Thread:", "text-soft", "small"),
                 lbl("Platform.runLater() OK", "mono", "text-emerald", "small"));
