@@ -1,6 +1,8 @@
 package com.encryptedlan.ui;
 
 import com.encryptedlan.config.AppConfig;
+import com.encryptedlan.config.LoggingConfig;
+import com.encryptedlan.config.AppConfig;
 import com.encryptedlan.contact.Contact;
 import com.encryptedlan.contact.ContactService;
 import com.encryptedlan.contact.ContactServiceImpl;
@@ -8,7 +10,6 @@ import com.encryptedlan.persistence.ContactRepository;
 import com.encryptedlan.persistence.Database;
 import java.nio.file.Path;
 import java.sql.SQLException;
-import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import javafx.stage.FileChooser;
@@ -210,13 +211,7 @@ public class MainApp extends Application {
         this.stage = primaryStage;
 
         config = AppConfig.load();
-
-        // Configuration provisoire des logs (M5-13).
-        Logger rootLogger = Logger.getLogger("");
-        rootLogger.setLevel(config.getLogLevel());
-        for (Handler handler : rootLogger.getHandlers()) {
-            handler.setLevel(config.getLogLevel());
-        }
+        LoggingConfig.configure(config);
         LOGGER.info("Application starting.");
 
         // 1. Initialiser la base de données SQLite
@@ -500,32 +495,32 @@ public class MainApp extends Application {
         // Contact selector card
         contactCombo = new ComboBox<>(contacts);
         contactCombo.setConverter(new StringConverter<>() {
-        @Override
-        public String toString(Contact c) {
-        return c == null ? "" : c.alias();
-    }
+            @Override
+            public String toString(Contact c) {
+                return c == null ? "" : c.alias();
+            }
 
-        @Override
-        public Contact fromString(String string) {
-        return null;
-    }
-});
+            @Override
+            public Contact fromString(String string) {
+                return null;
+            }
+        });
 
         contactCombo.setCellFactory(list -> new ListCell<>() {
-    @Override
-    protected void updateItem(Contact c, boolean empty) {
-        super.updateItem(c, empty);
-        setText(empty || c == null ? null : c.alias());
-    }
-});
+            @Override
+            protected void updateItem(Contact c, boolean empty) {
+                super.updateItem(c, empty);
+                setText(empty || c == null ? null : c.alias());
+            }
+        });
 
         contactCombo.setButtonCell(new ListCell<>() {
-    @Override
-    protected void updateItem(Contact c, boolean empty) {
-        super.updateItem(c, empty);
-        setText(empty || c == null ? null : c.alias());
-    }
-});
+            @Override
+            protected void updateItem(Contact c, boolean empty) {
+                super.updateItem(c, empty);
+                setText(empty || c == null ? null : c.alias());
+            }
+        });
         contactCombo.setMaxWidth(Double.MAX_VALUE);
         recipientFp = lbl("Fingerprint: Select contact...", "mono", "fp-box", "fp-box-soft");
         recipientFp.setMaxWidth(Double.MAX_VALUE);
@@ -599,30 +594,29 @@ public class MainApp extends Application {
     }
 
     private void startTransfer() {
-    Contact c = contactCombo.getValue();
+        Contact c = contactCombo.getValue();
 
-    if (c == null) {
-        Alert alert = new Alert(Alert.AlertType.WARNING);
-        alert.setTitle("No Contact Selected");
-        alert.setHeaderText("No destination contact");
-        alert.setContentText("Please add a contact before starting a transfer.");
-        alert.showAndWait();
-        return;
+        if (c == null) {
+            Alert alert = new Alert(Alert.AlertType.WARNING);
+            alert.setTitle("No Contact Selected");
+            alert.setHeaderText("No destination contact");
+            alert.setContentText("Please add a contact before starting a transfer.");
+            alert.showAndWait();
+            return;
+        }
+
+        transfers.add(0, new TransferItem(
+                "trn-" + (int) (Math.random() * 9000 + 1000),
+                Direction.SEND,
+                c.alias(),
+                c.fingerprint(),
+                selectedFileName,
+                selectedFileSize,
+                0,
+                12 + Math.random() * 6));
+
+        selectScreen("transfers");
     }
-
-    transfers.add(0, new TransferItem(
-            "trn-" + (int) (Math.random() * 9000 + 1000),
-            Direction.SEND,
-            c.alias(),
-            c.fingerprint(),
-            selectedFileName,
-            selectedFileSize,
-            0,
-            12 + Math.random() * 6
-    ));
-
-    selectScreen("transfers");
-}
 
     // ======================================================= SCREEN: TRANSFERS
     private Node buildTransfersScreen() {
@@ -653,36 +647,35 @@ public class MainApp extends Application {
 
     private void spawnTestTransfer() {
 
-    // Vérifier qu'il existe au moins un contact
-    if (contacts.isEmpty()) {
-        Alert alert = new Alert(Alert.AlertType.WARNING);
-        alert.setTitle("No Contacts");
-        alert.setHeaderText("No contact available");
-        alert.setContentText("Please add a contact before simulating a transfer.");
-        alert.showAndWait();
-        return;
+        // Vérifier qu'il existe au moins un contact
+        if (contacts.isEmpty()) {
+            Alert alert = new Alert(Alert.AlertType.WARNING);
+            alert.setTitle("No Contacts");
+            alert.setHeaderText("No contact available");
+            alert.setContentText("Please add a contact before simulating a transfer.");
+            alert.showAndWait();
+            return;
+        }
+
+        Contact c = contacts.get((int) (Math.random() * contacts.size()));
+
+        String[] names = {
+                "dataset_eval.bin",
+                "video_demo_1080p.mkv",
+                "disk_clone.img",
+                "weights.pt"
+        };
+
+        transfers.add(0, new TransferItem(
+                "trn-" + (int) (Math.random() * 9000 + 1000),
+                Math.random() > 0.5 ? Direction.SEND : Direction.RECEIVE,
+                c.alias(),
+                c.fingerprint(),
+                names[(int) (Math.random() * names.length)],
+                (long) ((80 + Math.random() * 300) * 1048576),
+                0,
+                9 + Math.random() * 8));
     }
-
-    Contact c = contacts.get((int) (Math.random() * contacts.size()));
-
-    String[] names = {
-        "dataset_eval.bin",
-        "video_demo_1080p.mkv",
-        "disk_clone.img",
-        "weights.pt"
-    };
-
-    transfers.add(0, new TransferItem(
-            "trn-" + (int) (Math.random() * 9000 + 1000),
-            Math.random() > 0.5 ? Direction.SEND : Direction.RECEIVE,
-            c.alias(),
-            c.fingerprint(),
-            names[(int) (Math.random() * names.length)],
-            (long) ((80 + Math.random() * 300) * 1048576),
-            0,
-            9 + Math.random() * 8
-    ));
-}
 
     private void cancelTransfer(TransferItem t) {
         if (t.getStatus() != TransferStatus.IN_PROGRESS)

@@ -4,6 +4,8 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.util.function.Consumer;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 /**
  * Manages incoming and outgoing TCP connections.
@@ -12,6 +14,9 @@ import java.util.function.Consumer;
  * applies to the total number of reserved peer connections.
  */
 public class NetworkServiceImp implements NetworkService {
+
+    private static final Logger LOGGER =
+            Logger.getLogger(NetworkServiceImp.class.getName());
 
     private static final int CONNECT_TIMEOUT_MS = 5_000;
     private static final int SOCKET_READ_TIMEOUT_MS = 30_000;
@@ -136,7 +141,7 @@ public class NetworkServiceImp implements NetworkService {
         try {
             socket.close();
         } catch (IOException closeException) {
-            System.err.println("Error while closing socket: " + closeException.getMessage());
+            LOGGER.log(Level.WARNING, "Error while closing socket", closeException);
         }
     }
 }
