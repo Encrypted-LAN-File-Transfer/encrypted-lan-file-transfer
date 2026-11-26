@@ -557,4 +557,176 @@ class TransferRecordRepositoryTest {
         assertEquals(0L, loaded.fileSize());
         assertEquals(0L, loaded.bytesDone());
     }
+
+    @Test
+    void shouldPreserveTransferHistoryAfterContactDeletion()
+            throws Exception {
+
+        Contact contact = createAndSaveContact();
+
+        ContactRepository contactRepository =
+                new ContactRepository(database);
+
+        TransferRecord original = new TransferRecord(
+                null,
+                UUID.randomUUID(),
+                contact.id(),
+                "report.pdf",
+                1024L,
+                1024L,
+                Direction.SEND,
+                TransferStatus.COMPLETED,
+                STARTED_AT,
+                COMPLETED_AT
+        );
+
+        TransferRecord saved = repository.insert(original);
+
+        assertTrue(
+                contactRepository.deleteById(contact.id())
+        );
+
+        assertTrue(
+                contactRepository.findById(contact.id()).isEmpty()
+        );
+
+        TransferRecord expected = new TransferRecord(
+                saved.id(),
+                saved.transferId(),
+                null,
+                saved.fileName(),
+                saved.fileSize(),
+                saved.bytesDone(),
+                saved.direction(),
+                saved.status(),
+                saved.startedAt(),
+                saved.completedAt()
+        );
+
+        assertEquals(
+                List.of(expected),
+                repository.findAll()
+        );
+    }
+
+    @Test
+    void shouldPreserveAllTransfersOfDeletedContact()
+            throws Exception {
+
+        Contact contact = createAndSaveContact();
+
+        ContactRepository contactRepository =
+                new ContactRepository(database);
+
+        TransferRecord first = repository.insert(
+                new TransferRecord(
+                        null,
+                        UUID.randomUUID(),
+                        contact.id(),
+                        "first.pdf",
+                        1024L,
+                        1024L,
+                        Direction.SEND,
+                        TransferStatus.COMPLETED,
+                        STARTED_AT,
+                        COMPLETED_AT
+                )
+        );
+
+        TransferRecord second = repository.insert(
+                new TransferRecord(
+                        null,
+                        UUID.randomUUID(),
+                        contact.id(),
+                        "second.pdf",
+                        2048L,
+                        512L,
+                        Direction.RECEIVE,
+                        TransferStatus.FAILED,
+                        STARTED_AT.plusSeconds(60),
+                        COMPLETED_AT.plusSeconds(60)
+                )
+        );
+
+        assertTrue(
+                contactRepository.deleteById(contact.id())
+        );
+
+        List<TransferRecord> records = repository.findAll();
+
+        assertEquals(2, records.size());
+
+        assertAll(
+                () -> assertEquals(
+                        second.transferId(),
+                        records.get(0).transferId()
+                ),
+                () -> assertEquals(
+                        first.transferId(),
+                        records.get(1).transferId()
+                ),
+                () -> assertNull(records.get(0).contactId()),
+                () -> assertNull(records.get(1).contactId()),
+                () -> assertEquals(
+                        TransferStatus.FAILED,
+                        records.get(0).status()
+                ),
+                () -> assertEquals(
+                        TransferStatus.COMPLETED,
+                        records.get(1).status()
+                )
+        );
+    }
+
+
+    @Test
+    void shouldNotModifyUnrelatedTransfersAfterContactDeletion()
+            throws Exception {
+
+        Contact contact = createAndSaveContact();
+
+        ContactRepository contactRepository =
+                new ContactRepository(database);
+
+        TransferRecord unrelated =
+                repository.insert(createRecord());
+
+        TransferRecord linked = repository.insert(
+                new TransferRecord(
+                        null,
+                        UUID.randomUUID(),
+                        contact.id(),
+                        "linked.pdf",
+                        1024L,
+                        1024L,
+                        Direction.SEND,
+                        TransferStatus.COMPLETED,
+                        STARTED_AT,
+                        COMPLETED_AT
+                )
+        );
+
+        assertTrue(
+                contactRepository.deleteById(contact.id())
+        );
+
+        List<TransferRecord> records = repository.findAll();
+
+        assertEquals(2, records.size());
+
+        TransferRecord loadedUnrelated = records.stream()
+                .filter(record -> record.transferId()
+                        .equals(unrelated.transferId()))
+                .findFirst()
+                .orElseThrow();
+
+        TransferRecord loadedLinked = records.stream()
+                .filter(record -> record.transferId()
+                        .equals(linked.transferId()))
+                .findFirst()
+                .orElseThrow();
+
+        assertEquals(unrelated, loadedUnrelated);
+        assertNull(loadedLinked.contactId());
+    }
 }

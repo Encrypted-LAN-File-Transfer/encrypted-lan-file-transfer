@@ -154,3 +154,57 @@ Integration tests use isolated temporary SQLite databases and cover insertion, r
 - Integration with the transfer lifecycle managed by M7.
 
 Automatic transfer history insertion is outside the scope of M5-16 and will be addressed in M5-18.
+
+### Transfer history retention after contact deletion — M5-17
+
+**Decision:** Transfer history must be preserved when an associated contact is deleted.
+
+#### Rationale
+
+Transfer history represents past application activity and must remain available independently of the current contact list.
+
+Deleting a contact must not result in the loss of historical transfer records.
+
+#### Implementation
+
+The SQLite schema enforces this behavior through the following foreign key constraint:
+
+```sql
+FOREIGN KEY (contact_id) REFERENCES contacts(id)
+    ON DELETE SET NULL
+```
+
+When a contact is deleted:
+
+- The contact is removed from the contacts table.
+- Associated transfer records are preserved.
+- Their `contact_id` is automatically set to `NULL`.
+- All other transfer record fields remain unchanged.
+- Transfers unrelated to the deleted contact remain unaffected.
+
+The Java persistence model represents a missing contact identifier using a nullable `Long`.
+
+#### UI integration — M5/M6 contract
+
+Transfer history consumers must support records without an associated contact.
+
+The following display rules apply:
+
+- If the associated contact exists, display its alias.
+- If `contactId` is `null`, display `Unknown or deleted contact`.
+- If the associated contact cannot be found, display `Unknown or deleted contact`.
+- The absence of an associated contact must not prevent a transfer record from being displayed.
+
+The fallback label is a presentation-layer value and must not be stored in the database.
+
+**Status:** Proposed by M5, pending M6 confirmation and implementation.
+
+#### Verification
+
+Integration tests in `TransferRecordRepositoryTest` verify:
+
+- Preservation of all transfer record fields except the contact identifier.
+- Preservation of multiple transfers associated with a deleted contact.
+- Isolation of unrelated transfer records.
+
+This decision is independent of the pending transfer timestamp contract.
