@@ -387,6 +387,53 @@ class TransferRecordTest {
         );
     }
 
+    @ParameterizedTest
+    @EnumSource(value = TransferStatus.class, names = {
+            "COMPLETED", "FAILED", "REJECTED", "CANCELLED"
+    })
+    void shouldRejectTerminalStatusWithoutCompletedAt(
+            TransferStatus status
+    ) {
+        long bytesDone = status == TransferStatus.COMPLETED
+                ? 1024L : 0L;
+
+        IllegalArgumentException exception = assertThrows(
+                IllegalArgumentException.class, () -> createRecord(
+                        null, TRANSFER_ID, 2L,
+                        "report.pdf", 1024L, bytesDone,
+                        Direction.SEND, status,
+                        STARTED_AT, null
+                )
+        );
+
+        assertEquals(
+                "A terminal transfer must have a completedAt timestamp",
+                exception.getMessage()
+        );
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = TransferStatus.class, names = {
+            "PENDING", "AWAITING_ACCEPT", "IN_PROGRESS"
+    })
+    void shouldRejectNonTerminalStatusWithCompletedAt(
+            TransferStatus status
+    ) {
+        IllegalArgumentException exception = assertThrows(
+                IllegalArgumentException.class, () -> createRecord(
+                        null, TRANSFER_ID, 2L,
+                        "report.pdf", 1024L, 0L,
+                        Direction.SEND, status,
+                        STARTED_AT, COMPLETED_AT
+                )
+        );
+
+        assertEquals(
+                "A non-terminal transfer must not have a completedAt timestamp",
+                exception.getMessage()
+        );
+    }
+
     // --------------------------------------------------
     // Record equality
     // --------------------------------------------------

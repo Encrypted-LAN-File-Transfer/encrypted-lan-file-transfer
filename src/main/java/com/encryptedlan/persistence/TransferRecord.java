@@ -1,3 +1,4 @@
+
 package com.encryptedlan.persistence;
 
 import com.encryptedlan.transfer.Direction;
@@ -15,8 +16,11 @@ import java.util.UUID;
  * The contact identifier may be null for an unknown
  * or deleted contact.
  *
- * Timestamp/status consistency rules for completedAt
- * are pending M5/M7 contract validation.
+ * startedAt represents the transfer creation timestamp.
+ * completedAt is required for terminal statuses and
+ * must be null for non-terminal statuses.
+ *
+ * Timestamp rules follow the validated M5/M7 contract.
  */
 public record TransferRecord(
         Long id,
@@ -64,6 +68,18 @@ public record TransferRecord(
                 && bytesDone != fileSize) {
             throw new IllegalArgumentException(
                     "A completed transfer must contain all bytes");
+        }
+
+        // Timestamp consistency — M5/M7 contract
+
+        if (status.isTerminal() && completedAt == null) {
+            throw new IllegalArgumentException(
+                    "A terminal transfer must have a completedAt timestamp");
+        }
+
+        if (!status.isTerminal() && completedAt != null) {
+            throw new IllegalArgumentException(
+                    "A non-terminal transfer must not have a completedAt timestamp");
         }
     }
 }
