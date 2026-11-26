@@ -1,3 +1,4 @@
+
 package com.encryptedlan.transfer;
 
 import java.time.Instant;
@@ -11,10 +12,11 @@ public class Transfer {
     private final Direction direction;
     private final long totalBytes;
     private final Long contactId;
+    private final Instant startedAt;
 
     private volatile long bytesDone;
     private volatile TransferStatus status = TransferStatus.PENDING;
-    private volatile Instant startedAt;
+    private volatile Instant completedAt;
 
     public Transfer(String fileName, Direction direction, long totalBytes) {
         this(UUID.randomUUID(), fileName, direction, totalBytes, null);
@@ -40,6 +42,7 @@ public class Transfer {
 
         this.totalBytes = totalBytes;
         this.contactId = contactId;
+        this.startedAt = Instant.now();
     }
 
     public static Transfer incoming(UUID id, String fileName, long totalBytes) {
@@ -57,6 +60,7 @@ public class Transfer {
     public long getTotalBytes() { return totalBytes; }
     public Long getContactId() { return contactId; }
     public Instant getStartedAt() { return startedAt; }
+    public Instant getCompletedAt() { return completedAt; }
     public TransferStatus getStatus() { return status; }
     public long getBytesDone() { return bytesDone; }
 
@@ -71,8 +75,8 @@ public class Transfer {
                     "Cannot complete a transfer with missing bytes");
         }
 
-        if (next == TransferStatus.IN_PROGRESS && startedAt == null) {
-            startedAt = Instant.now();
+        if (next.isTerminal()) {
+            completedAt = Instant.now();
         }
 
         status = next;

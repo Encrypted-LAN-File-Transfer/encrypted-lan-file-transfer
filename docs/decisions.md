@@ -3,10 +3,11 @@
 **Scope:** integrated architecture (M1 Network, M2 Framing, Crypto, M5 Contacts/Persistence, M7 Transfer, UI)  
 **Review baseline:** uploaded `encrypted-lan-file-transfer-develop (4).zip`, inspected 2026-11-20  
 **Status:** **DRAFT FOR TEAM REVIEW — not an approved specification**  
+**M5 update:** `feature/transfer-record`, 2026-11-26; timestamp lifecycle agreed with M7 and local Maven verification reported successful; code review and merge pending.  
 **Owners for review:** M1 / M2 / Crypto / M5 / M7 / UI  
 **Related:** `docs/protocol.md`, `docs/database/data-dictionary.md`, `src/main/resources/schema.sql`
 
-> **Reading convention:** **IMPLEMENTED** means verified in this archive; **PROPOSED** is an integration decision not yet merged; **OPEN** must be agreed before interoperability. These are not interchangeable. This document replaces the outdated claim of “18 tests” and the module-only scope of the previous document. It does **not** claim team approval.
+> **Reading convention:** **IMPLEMENTED** means verified in the review baseline or explicitly updated for the M5 branch above; **PROPOSED** is an integration decision not yet merged; **OPEN** must be agreed before interoperability. These are not interchangeable. This document replaces the outdated claim of “18 tests” and the module-only scope of the previous document. It does **not** claim team approval.
 
 ## 1. Scope, ownership, module boundaries
 
@@ -16,7 +17,7 @@
 | M2 framing | `Message`, `MessageType`, `MessageCodec`; see `protocol.md` | Encode/decode TYPE/LENGTH/PAYLOAD; payload bytes remain opaque. |
 | Crypto | `KeyPairManager`, `Fingerprint`, `SessionKey`, `AesGcmChunkCipher` | Crypto primitives exist; **peer authentication, key exchange, nonce derivation and secure session integration are not established by these classes**. |
 | M5 contacts | `Contact`, `ContactService`, `ContactServiceImpl`, `ContactRepository` | Contact identity and address book. |
-| M5 persistence | `Database`, `schema.sql`, `ContactRepository` | SQLite initialization and contacts persistence; **no `TransferRecordRepository` is present**. |
+| M5 persistence | `Database`, `schema.sql`, `ContactRepository`, `TransferRecord`, `TransferRecordRepository` | SQLite initialization, contacts persistence, transfer history storage and retention after contact deletion. Automatic history insertion is planned for M5-18. |
 | M7 transfer | `Transfer`, `TransferStatus`, `SafeFileName`, `TransferException`, `TransferService` and `TransferListener` interfaces | Transfer state, file-name safety; **no `TransferServiceImpl`, file receiver/writer, payload codec or end-to-end pipeline**. |
 | UI | `MainApp` | UI exists; transfer/contact demo data and simulated actions are present; not evidence of end-to-end integration. |
 
@@ -24,13 +25,13 @@
 
 ## 2. Existing transfer model and state machine — IMPLEMENTED
 
-`Transfer` holds `UUID id`, validated NFC `fileName`, `Direction` (`SEND` / `RECEIVE`), `long totalBytes`, nullable `Long contactId`, atomic `bytesDone`, `TransferStatus status`, and nullable `Instant startedAt`.
+`Transfer` holds `UUID id`, validated NFC `fileName`, `Direction` (`SEND` / `RECEIVE`), `long totalBytes`, nullable `Long contactId`, `bytesDone`, `TransferStatus status`, immutable `Instant startedAt`, and nullable `Instant completedAt`.
 
 - The existing `Transfer(String, Direction, long)` constructor is preserved; an overload accepts `Long contactId`.
 - `Transfer.incoming(UUID, String, long[, Long])` preserves the remote UUID and creates `Direction.RECEIVE`.
 - Validations: name via `SafeFileName`, non-null direction/id, non-negative size, positive contact ID if present.
-- `addBytes(long)` rejects nonpositive increments and over-limit totals using an `AtomicLong` compare-and-set loop. It is **not currently restricted by transfer status**.
-- `moveTo()` is synchronized; `status` is volatile. **Currently `startedAt` becomes non-null only on the first transition to `IN_PROGRESS`.**
+- `addBytes(long)` rejects nonpositive increments, over-limit totals and updates after a terminal state; synchronized updates protect the counter.
+- `moveTo()` is synchronized; `status` is volatile. `startedAt` is initialized during construction and remains immutable. `completedAt` is initialized when a valid transition reaches a terminal state. All transition validations occur before timestamp modification. A transition to `COMPLETED` requires `bytesDone == totalBytes`.
 
 | Current state | Allowed next states |
 |---|---|
@@ -39,7 +40,7 @@
 | `IN_PROGRESS` | `COMPLETED`, `CANCELLED`, `FAILED` |
 | `COMPLETED`, `REJECTED`, `FAILED`, `CANCELLED` | none |
 
-**OPEN:** Determine which local and remote events cause each transition, how an early cancellation is represented (`PENDING -> CANCELLED` is currently invalid), and whether `COMPLETED` requires `bytesDone == totalBytes` and authenticated final acknowledgment. Do not change `TransferStatus.canMoveTo()` without a compatibility review.
+**OPEN:** Determine which local and remote events cause each transition, how an early cancellation is represented (`PENDING -> CANCELLED` is currently invalid), and whether `COMPLETED` also requires authenticated final acknowledgment. Do not change `TransferStatus.canMoveTo()` without a compatibility review.
 
 ## 3. Contact identity contract — PROPOSED, strongly supported by M5
 
@@ -49,13 +50,63 @@
 - SQLite allows nullable contact FK and `ON DELETE SET NULL`; `ContactService` may resolve a local numeric ID to `host`, `port`, and public key before connecting.
 - **OPEN:** Whether `sendFile` should accept `long` (required contact) or `Long` (nullable); behavior for an unknown/deleted contact, and whether remote, unknown senders are stored with `contactId = NULL`.
 
-## 4. Timestamps and persistence — OPEN inconsistency
+## 4. Timestamps and persistence — M5/M7 agreed contract
 
-- **IMPLEMENTED:** `Transfer.startedAt` is `null` until `IN_PROGRESS`.
-- **IMPLEMENTED:** SQLite v1 `transfer_records.started_at TEXT NOT NULL`; `completed_at TEXT` nullable. The schema does not mandate a date string format and does not enforce status/timestamp correspondence.
-- **M5 proposal:** Use `startedAt` as the **creation time** assigned in `PENDING`, enabling a non-null database value from inception.
-- **RECOMMENDED PROPOSAL:** Adopt M5 semantics in a separate model/test PR; set creation time on construction, preserve it through status changes. Define `completedAt` as finalization time on any terminal state *if* agreed (schema column exists but the model does not expose it). Specify UTC ISO-8601 (`Instant.toString()`) for SQLite `TEXT` before implementing history writes.
-- **OPEN:** Migrate semantics safely; avoid silently redefining the meaning of `started_at` for already stored rows. No transfer history repository currently exists in this archive.
+**Status:** Timestamp lifecycle approved by M5 and M7, implemented and locally tested. Code review and merge pending.
+
+### Timestamp semantics
+
+- `startedAt` represents the transfer creation time.
+- It is initialized during construction while the transfer is in the `PENDING` state.
+- It is mandatory and immutable throughout the transfer lifecycle.
+- The same rules apply to incoming and outgoing transfers.
+- `completedAt` represents the time at which a transfer reaches a terminal state.
+- It remains null for non-terminal states.
+- It is initialized when a valid transition reaches a terminal state.
+- Terminal states are identified using `TransferStatus.isTerminal()`.
+
+### Status and timestamp consistency
+
+| Transfer status | startedAt | completedAt |
+|---|---|---|
+| PENDING | Required | Null |
+| AWAITING_ACCEPT | Required | Null |
+| IN_PROGRESS | Required | Null |
+| COMPLETED | Required | Required |
+| FAILED | Required | Required |
+| REJECTED | Required | Required |
+| CANCELLED | Required | Required |
+
+### Transition safety
+
+- Existing state machine transitions are preserved.
+- Transition validation must occur before any timestamp modification.
+- Invalid transitions must not modify the transfer status or either timestamp.
+- A terminal timestamp must not be overwritten by subsequent invalid transition attempts.
+
+### Persistence contract
+
+- `TransferRecord` enforces consistency between transfer status and timestamp presence.
+- SQLite stores timestamps in `started_at` and `completed_at`.
+- `started_at` is mandatory; `completed_at` is nullable at schema level.
+- The schema does not enforce status/timestamp correspondence.
+- The repository serializes timestamps as ISO-8601 UTC strings using `Instant.toString()` and reads them using `Instant.parse()`.
+- Chronological ordering uses Java `Instant` comparisons.
+
+### Verification
+
+The timestamp lifecycle and persistence constraints are covered by `TransferTest`, `TransferStatusTest`, `TransferRecordTest` and `TransferRecordRepositoryTest`.
+
+The complete `mvn clean verify` was reported successful by M5 following implementation. The exact test count was not provided.
+
+### Remaining considerations
+
+- Formal team approval of the timestamp serialization format.
+- Whether to enforce `completedAt >= startedAt`.
+- Compatibility with any previously persisted records using the former timestamp semantics.
+- Automatic persistence of terminal transfers during M5-18.
+
+**Decision reference:** M5/M7 GitHub issue concerning transfer timestamp alignment (M5-15 prerequisite).
 
 ## 5. Framing and payload boundary — IMPLEMENTED vs PROPOSED
 
@@ -101,7 +152,7 @@
 | ID | Decision needed | Owner(s) | Gate |
 |---|---|---|---|
 | D-01 | Change `TransferService.sendFile` to `Long` / `long`, unknown-contact behavior | M5 + M7 + UI | Before service implementation |
-| D-02 | `startedAt` creation-time semantics and UTC storage format; terminal timestamp | M5 + M7 | Before history writes |
+| D-02 | Timestamp lifecycle approved and implemented; UTC storage format approval pending | M5 + M7 | Before history integration |
 | D-03 | Ratify field-by-field payload wire specification, sizes, strict parsing | M2 + M7 | Before payload codec implementation |
 | D-04 | ACK final vs per chunk, retransmission, recovery and zero-length completion | M2 + M7 | Before integration |
 | D-05 | Secure handshake, nonce/AAD/tag layout, encryption boundary, digest authentication | Crypto + M2 + M7 | Before secure exchange |
@@ -113,8 +164,98 @@
 ## 11. Suggested PR sequence — not committed in the reviewed archive
 
 1. **Documentation PR** containing only the reviewed drafts and explicit open questions.
-2. **M5/M7 contract alignment PR** changing `contactId` signature and `startedAt` semantics only after D-01/D-02 sign-off; update unit tests and callers.
+2. **M5/M7 contract alignment PR** covering timestamp lifecycle alignment (implemented on `feature/transfer-record`, review and merge pending); the `contactId` service signature remains subject to D-01 sign-off. Update unit tests and callers as applicable.
 3. **M2/M7 payload codec PR** after D-03/D-04/D-06 approval; golden byte fixtures and strict malformed payload tests.
 4. **Secure transport and reception integration PRs** after Crypto review and D-05/D-08; separate persistence, UI and full end-to-end verification.
 
 **Approval record:** pending — do not mark `ELAN-6`, M2/M7 protocol, or end-to-end file transfer complete based only on this document.
+
+### Transfer history repository — M5-16
+
+**Status:** Implemented and tested. Timestamp lifecycle approved by M5/M7 and enforced by TransferRecord. Code review and merge pending.
+
+#### Repository contract
+
+- `TransferRecordRepository.insert(TransferRecord record)` inserts a new transfer record and returns an immutable record containing the generated SQLite identifier.
+- `TransferRecordRepository.findAll()` returns all transfer records, ordered from newest to oldest by `startedAt`.
+- Records with identical timestamps are ordered by descending database identifier.
+
+#### Persistence rules
+
+- UUIDs are stored as text.
+- Directions and transfer statuses are stored using their enum names.
+- Timestamps are currently stored as ISO-8601 UTC strings using `Instant.toString()`.
+- Nullable contact identifiers and completion timestamps are preserved.
+- Duplicate transfer identifiers are rejected by the database.
+- Foreign key constraints are enforced.
+
+#### Ordering strategy
+
+Chronological ordering is performed in Java using `Instant` comparisons to preserve nanosecond precision and avoid incorrect lexicographical ordering of timestamps with variable fractional precision.
+
+This approach may be revisited when pagination is introduced.
+
+#### Testing
+
+Integration tests use isolated temporary SQLite databases and cover insertion, retrieval, generated identifiers, nullable fields, integrity constraints, chronological ordering, timestamp precision and persistence after reopening the database.
+
+#### Pending decisions
+
+- Final approval of the timestamp storage contract.
+- Integration with the transfer lifecycle managed by M7.
+
+Automatic transfer history insertion is outside the scope of M5-16 and will be addressed in M5-18.
+
+### Transfer history retention after contact deletion — M5-17
+
+**Decision:** Transfer history must be preserved when an associated contact is deleted.
+
+#### Rationale
+
+Transfer history represents past application activity and must remain available independently of the current contact list.
+
+Deleting a contact must not result in the loss of historical transfer records.
+
+#### Implementation
+
+The SQLite schema enforces this behavior through the following foreign key constraint:
+
+```sql
+FOREIGN KEY (contact_id) REFERENCES contacts(id)
+    ON DELETE SET NULL
+```
+
+When a contact is deleted:
+
+- The contact is removed from the contacts table.
+- Associated transfer records are preserved.
+- Their `contact_id` is automatically set to `NULL`.
+- All other transfer record fields remain unchanged.
+- Transfers unrelated to the deleted contact remain unaffected.
+
+The Java persistence model represents a missing contact identifier using a nullable `Long`.
+
+#### UI integration — M5/M6 contract
+
+Transfer history consumers must support records without an associated contact.
+
+The following display rules apply:
+
+- If the associated contact exists, display its alias.
+- If `contactId` is `null`, display `Unknown or deleted contact`.
+- If the associated contact cannot be found, display `Unknown or deleted contact`.
+- The absence of an associated contact must not prevent a transfer record from being displayed.
+
+The fallback label is a presentation-layer value and must not be stored in the database.
+
+**Status:** Proposed by M5, pending M6 confirmation and implementation.
+
+#### Verification
+
+Integration tests in `TransferRecordRepositoryTest` verify:
+
+- Preservation of all transfer record fields except the contact identifier.
+- Preservation of multiple transfers associated with a deleted contact.
+- Isolation of unrelated transfer records.
+
+This decision is independent of the transfer timestamp contract.
