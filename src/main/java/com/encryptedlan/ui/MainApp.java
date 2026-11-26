@@ -2,7 +2,6 @@ package com.encryptedlan.ui;
 
 import com.encryptedlan.config.AppConfig;
 import com.encryptedlan.config.LoggingConfig;
-import com.encryptedlan.config.AppConfig;
 import com.encryptedlan.contact.Contact;
 import com.encryptedlan.contact.ContactService;
 import com.encryptedlan.contact.ContactServiceImpl;
