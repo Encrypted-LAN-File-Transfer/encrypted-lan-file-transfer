@@ -118,3 +118,39 @@
 4. **Secure transport and reception integration PRs** after Crypto review and D-05/D-08; separate persistence, UI and full end-to-end verification.
 
 **Approval record:** pending — do not mark `ELAN-6`, M2/M7 protocol, or end-to-end file transfer complete based only on this document.
+### Transfer history repository — M5-16
+
+**Status:** Implemented and tested. Final timestamp contract pending M5/M7 approval.
+
+#### Repository contract
+
+- `TransferRecordRepository.insert(TransferRecord record)` inserts a new transfer record and returns an immutable record containing the generated SQLite identifier.
+- `TransferRecordRepository.findAll()` returns all transfer records, ordered from newest to oldest by `startedAt`.
+- Records with identical timestamps are ordered by descending database identifier.
+
+#### Persistence rules
+
+- UUIDs are stored as text.
+- Directions and transfer statuses are stored using their enum names.
+- Timestamps are currently stored as ISO-8601 UTC strings using `Instant.toString()`.
+- Nullable contact identifiers and completion timestamps are preserved.
+- Duplicate transfer identifiers are rejected by the database.
+- Foreign key constraints are enforced.
+
+#### Ordering strategy
+
+Chronological ordering is performed in Java using `Instant` comparisons to preserve nanosecond precision and avoid incorrect lexicographical ordering of timestamps with variable fractional precision.
+
+This approach may be revisited when pagination is introduced.
+
+#### Testing
+
+Integration tests use isolated temporary SQLite databases and cover insertion, retrieval, generated identifiers, nullable fields, integrity constraints, chronological ordering, timestamp precision and persistence after reopening the database.
+
+#### Pending decisions
+
+- Final consistency rules between transfer status and `completedAt`.
+- Final approval of the timestamp storage contract.
+- Integration with the transfer lifecycle managed by M7.
+
+Automatic transfer history insertion is outside the scope of M5-16 and will be addressed in M5-18.
