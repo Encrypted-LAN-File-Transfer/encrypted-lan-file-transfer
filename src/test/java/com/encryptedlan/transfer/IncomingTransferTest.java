@@ -2,14 +2,23 @@ package com.encryptedlan.transfer;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import com.sun.nio.file.ExtendedOpenOption;
 import java.io.IOException;
+import java.nio.channels.FileChannel;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.logging.Handler;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
 class IncomingTransferTest {
@@ -129,5 +138,52 @@ class IncomingTransferTest {
                 assertEquals(0, files.count());
             }
         }
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void keepsPublishSuccessfulWhenTemporaryLinkCleanupAndLoggingFail() throws IOException {
+        byte[] content = {65};
+        Transfer transfer = Transfer.incoming(UUID.randomUUID(), "received.txt", content.length);
+        transfer.moveTo(TransferStatus.AWAITING_ACCEPT);
+        var loggingAttempted = new AtomicBoolean();
+        Logger logger = Logger.getLogger(IncomingFileWriter.class.getName());
+        Handler brokenHandler = new Handler() {
+            @Override
+            public void publish(LogRecord record) {
+                loggingAttempted.set(true);
+                throw new IllegalStateException("Injected logging failure");
+            }
+
+            @Override
+            public void flush() { }
+
+            @Override
+            public void close() { }
+        };
+        logger.addHandler(brokenHandler);
+
+        Path temporary;
+        Path received;
+        try (var incoming = new IncomingTransfer(transfer, directory)) {
+            incoming.receiveChunk(0, content);
+            try (var files = Files.list(directory)) {
+                temporary = files.findFirst().orElseThrow();
+            }
+            try (var openFile = FileChannel.open(temporary, StandardOpenOption.READ,
+                    ExtendedOpenOption.NOSHARE_DELETE)) {
+                received = incoming.finish();
+
+                assertTrue(loggingAttempted.get());
+                assertEquals(TransferStatus.COMPLETED, transfer.getStatus());
+                assertArrayEquals(content, Files.readAllBytes(received));
+                assertTrue(Files.exists(temporary));
+            }
+        } finally {
+            logger.removeHandler(brokenHandler);
+        }
+        assertFalse(Files.exists(temporary));
+        assertEquals(TransferStatus.COMPLETED, transfer.getStatus());
+        assertArrayEquals(content, Files.readAllBytes(received));
     }
 }

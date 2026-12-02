@@ -92,8 +92,12 @@ public final class IncomingFileWriter implements AutoCloseable {
         try {
             removeTemporaryLink();
         } catch (IOException | SecurityException cleanupError) {
-            LOGGER.log(Level.WARNING, "Could not remove the published file's temporary link",
-                    cleanupError);
+            try {
+                LOGGER.log(Level.WARNING, "Could not remove the published file's temporary link",
+                        cleanupError);
+            } catch (RuntimeException ignored) {
+                // A logging handler cannot invalidate an already published file.
+            }
         }
         return destination;
     }
