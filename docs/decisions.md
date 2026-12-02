@@ -112,17 +112,17 @@ The complete `mvn clean verify` was reported successful by M5 following implemen
 
 **IMPLEMENTED by M2:** `TYPE` = 1 byte, `LENGTH` = 4-byte signed big-endian integer, `PAYLOAD` = exactly `LENGTH` raw bytes. Valid frame payload length: `0..1,048,576` bytes. Codes: `TRANSFER_OFFER=1`, `TRANSFER_ACCEPT=2`, `TRANSFER_REJECT=3`, `FILE_CHUNK=4`, `TRANSFER_COMPLETE=5`, `TRANSFER_ACK=6`, `TRANSFER_ERROR=7`. `MessageCodec` validates framing only. `PeerConnection.send` serializes writes; `receive` permits one reader at a time and wraps I/O errors in `NetworkException`.
 
-**PROPOSED with M2:** `DataOutputStream` / `DataInputStream` for **application payloads**, UUID as two big-endian longs, UTF-8 with explicit byte length (not Java's modified UTF-8 `writeUTF()`), chunk data 64 KiB, transfer-id in every message. The exact draft is in `docs/protocol.md` §8–§12. **No payload serialization class has been implemented in the archive.**
+**PROPOSED with M2:** `DataOutputStream` / `DataInputStream` for **application payloads**, UUID as two big-endian longs, UTF-8 with explicit byte length (not Java's modified UTF-8 `writeUTF()`), chunk data 64 KiB, transfer-id in every message. The candidate layouts are in `docs/protocol.md` §§4–7. Payload serialization remains pending.
 
-**OPEN / blocking wire compatibility:** Final ACK strategy (per-chunk vs final), SHA-256 file digest placement and authenticity, error and rejection codes, whether chunks contain plaintext or ciphertext and how nonce/AAD/tags travel, authentication and key establishment, retransmission and resume behavior. None of these can be inferred from the framing class.
+**OPEN / blocking wire compatibility:** #37 records the M2/M7 agreement on one final ACK after successful publication. Its authenticated representation is open in #39. The team still needs to agree on the file digest and its authentication, error and rejection codes, authenticated chunk metadata, key establishment, and retransmission or resume behavior.
 
 ## 6. File name and file write safety — IMPLEMENTED/INTEGRATION REQUIRED
 
 **IMPLEMENTED:** `SafeFileName.validate` normalizes to NFC and rejects null/empty names, names over 255 UTF-8 bytes, traversal or separators, control and bidirectional-control characters, forbidden Windows characters and Windows device names including superscript variants. `resolveInside` chooses a lexical child of the user-selected destination directory, includes collision suffixes (with UTF-8-aware stem shortening), and counts dangling symlinks as occupied (`NOFOLLOW_LINKS`). A user-selected directory symlink may be followed deliberately.
 
-**IMPLEMENTED:** `IncomingTransfer` consumes consecutive plaintext chunk indices starting at zero. `IncomingFileWriter` stages those bytes in the destination directory and checks the total before creating the final hard link. The hard link claims the final name without replacing an existing entry and requires filesystem support. Closing the writer removes the temporary link. See #34, #35, and #36.
+**IMPLEMENTED:** `IncomingTransfer` consumes consecutive plaintext chunk indices starting at zero. `IncomingFileWriter` stages those bytes in the destination directory and checks the total before creating the final hard link. The hard link claims the final name without replacing an existing entry and requires filesystem support. Since #53 the writer tries the next validated candidate on collision and removes the temporary link at publication, with a cleanup retry on close. See #34, #35, and #36 for the original local receive path.
 
-**OPEN:** The transfer pipeline still needs authenticated inbound metadata, a source of authenticated chunks, and integration coverage for the selected directory and concurrent receives.
+**OPEN:** The network-to-disk pipeline still needs authenticated inbound metadata and chunks, and end-to-end coverage of authenticated sessions, concurrent receives, and the final confirmation to the sender.
 
 **OPEN:** Windows long absolute paths beyond the filename component are handled by OS/JVM I/O outcomes; the 255-byte name limit is not a global path-length guarantee.
 

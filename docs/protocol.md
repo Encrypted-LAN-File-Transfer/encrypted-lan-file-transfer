@@ -108,9 +108,9 @@ This table is a **candidate specification** based on the M2/M7 team messages; it
 | `TRANSFER_OFFER` | `UUID transferId`, `utf8 fileName`, `int64 fileSize`, `int32 chunkSize` | 32 + name bytes | Verify fileName, fileSize and chunkSize; SHA-256 field **OPEN**, not included yet |
 | `TRANSFER_ACCEPT` | `UUID transferId` | 16 | Exactly 16 bytes; only for existing pending offer |
 | `TRANSFER_REJECT` | `UUID transferId`, `int32 reasonCode` | 20 | Code registry **OPEN** |
-| `FILE_CHUNK` | `UUID transferId`, `int32 chunkIndex`, `bytes chunkData` | 20 | Rest-of-payload is chunk data; plaintext vs encrypted format **OPEN** |
+| `FILE_CHUNK` | `UUID transferId`, `int32 chunkIndex`, remaining bytes of encrypted chunk | 20 | M2/M7 agreed on this envelope in #37, including a zero-based index and the 1 MiB limit for the whole payload. The authenticated session and encrypted chunk representation remain open with Crypto. |
 | `TRANSFER_COMPLETE` | `UUID transferId` | 16 | Means sender finished sending, **not** proof of receiver success |
-| `TRANSFER_ACK` | **Option A:** `UUID transferId`; **Option B:** UUID + `int32 chunkIndex` | 16 or 20 | **OPEN — one format must be selected before implementation** |
+| `TRANSFER_ACK` | **OPEN — authenticated final acknowledgement** | TBD | #37 records one final ACK after publication. The UUID-only proposal requires reconciliation with the authentication requirement discussed in #39. |
 | `TRANSFER_ERROR` | `UUID transferId`, `int32 errorCode`, `utf8 message` | 24 + message bytes | Code registry, max message bytes, disclosure/privacy **OPEN** |
 
 For a `utf8` field, a zero-byte string is permitted by the primitive encoding but **invalid for `fileName`**. UTF-8 payload length checking must happen **before allocating an attacker-controlled byte array**. Apply an explicit limit (255 bytes for fileName; separate proposed upper bound for error text, pending approval).
@@ -125,12 +125,7 @@ A zero-length file is valid in `Transfer`. It has no data chunks. Specify whethe
 
 ## 7. ACK and completion semantics — OPEN
 
-Two mutually incompatible candidates were discussed:
-
-- **A — Final ACK (recommended for simpler first version):** sender sends offered chunks then `TRANSFER_COMPLETE`; receiver validates counts, integrity and safe persistence, then replies `TRANSFER_ACK(transferId)`; sender marks completed only on authenticated confirmation according to agreed lifecycle policy.
-- **B — Per-chunk ACK:** receiver acknowledges each chunk via `TRANSFER_ACK(transferId, chunkIndex)` and still needs a defined final completion signal/ACK rule.
-
-The word “recommended” is not team approval. Define ACK behavior on reject/cancel/error, whether messages can be reordered/duplicated, timeout policy, connection loss recovery, and whether retries/resume are supported. **Do not ship a codec that accepts either format implicitly**; pin one grammar and test it.
+M2 and M7 agreed in #37 to send a single ACK after the receiver has validated and published the file. Before implementing the wire format, resolve the authenticated ACK representation with Crypto as discussed in #39. The sender needs authenticated confirmation before entering `COMPLETED`. Define how reject, cancel, error, delayed or duplicate messages, disconnects, timeouts, and retries affect the final acknowledgement.
 
 ## 8. SHA-256 and encryption integration — OPEN / SECURITY BLOCKER
 
@@ -142,7 +137,7 @@ The word “recommended” is not team approval. Define ACK behavior on reject/c
 
 ## 9. Receiving and persistence — OPEN / integration tasks
 
-Receiver must validate remote metadata with `SafeFileName`, resolve locally within user-selected folder, avoid overwrite even with concurrent arrivals, and ensure partially received files are not treated as complete. `SafeFileName.resolveInside` chooses a candidate but **does not create it**. Final destination reservation/move must not silently replace existing files. Broken symlinks are considered occupied.
+The local receiver uses `SafeFileName` and stages content in the selected destination. Since #53 the writer claims the first available validated candidate by creating its hard link, including when another receive claims a name concurrently. Existing entries, including dangling symlinks, keep their names. The destination must support hard links. The authenticated network path into the local receiver remains open.
 
 SQLite v1 `transfer_records` stores UUID as TEXT, contact FK as nullable INTEGER, `file_size`, `bytes_done`, direction and status, mandatory `started_at` TEXT and optional `completed_at` TEXT. As implemented in #46 for #43, `Transfer.startedAt` is initialized at creation in `PENDING` and is immutable. `completedAt` is set on entry to a terminal state. The repository writes both timestamps as ISO-8601 UTC strings.
 
@@ -165,7 +160,7 @@ For each message type, test exact byte encoding, decoding, rejected truncation, 
 | Standard UTF-8 int32 length + bytes, strict decoder | M2 + M7 | Proposed |
 | Offer, accept, reject, chunk, complete, error field order (§6) | M2 + M7 | Proposed |
 | 64 KiB plaintext chunk target and maximum permissible file/chunk count | M2 + M7 | Proposed / open limits |
-| ACK final versus per chunk; final success criterion | M2 + M7 | **Open** |
+| Final ACK after publication | M2 + M7 + Crypto | Timing agreed in #37. Authentication and wire representation open in #39. |
 | Numeric `reasonCode` / `errorCode` registry and message length | M2 + M7 | **Open** |
 | File SHA-256 inclusion and authentication | Crypto + M7 | **Open** |
 | AES-GCM session establishment, nonce/AAD and ciphertext payload | Crypto + M2 + M7 | **Open (security blocker)** |
