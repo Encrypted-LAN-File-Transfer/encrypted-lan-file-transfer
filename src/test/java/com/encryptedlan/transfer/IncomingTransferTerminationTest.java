@@ -70,6 +70,19 @@ class IncomingTransferTerminationTest {
     }
 
     @Test
+    void rejectsAChunkBeforeTheExpectedIndexArrives() throws IOException {
+        Transfer transfer = offer(2);
+        try (var incoming = new IncomingTransfer(transfer, directory)) {
+            assertThrows(IOException.class, () -> incoming.receiveChunk(1, new byte[]{66}));
+
+            assertEquals(TransferStatus.FAILED, transfer.getStatus());
+            assertEquals(0, transfer.getBytesDone());
+            assertNotNull(transfer.getCompletedAt());
+            assertEmptyDirectory();
+        }
+    }
+
+    @Test
     void keepsFinalFileAndStatusConsistentWhenFinishRacesWithCancellation() throws Exception {
         byte[] content = {65};
         Transfer transfer = offer(content.length);
