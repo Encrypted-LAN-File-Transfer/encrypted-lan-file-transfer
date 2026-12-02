@@ -39,7 +39,7 @@ src/
 │   │   ├── contact/      # Contact model, validation and services
 │   │   ├── crypto/       # Cryptographic primitives
 │   │   ├── network/      # TCP connections and message framing
-│   │   ├── persistence/  # SQLite initialization and contact repository
+│   │   ├── persistence/  # SQLite initialization, contact and transfer record repositories
 │   │   ├── transfer/     # Transfer model and incoming file handling
 │   │   └── ui/           # JavaFX interface
 │   └── resources/
@@ -62,12 +62,20 @@ The persistence layer uses JDBC with one connection per operation. Connections e
 | Table | Purpose | Current usage |
 | --- | --- | --- |
 | `contacts` | Contact ID, alias, public key, fingerprint, host and port | Persistent contact management |
-| `transfer_records` | Transfer ID, optional contact ID, file metadata, progress, direction, status and timestamps | Schema available; repository and history integration pending |
+| `transfer_records` | Transfer ID, optional contact ID, file metadata, progress, direction, status and timestamps | Schema, record model and repository available; runtime history integration pending |
 | `schema_version` | Applied schema version and timestamp | Initial version recorded |
 
-The contact fingerprint is unique. The `transfer_records.contact_id` foreign key is nullable and uses `ON DELETE SET NULL`, so deleting a contact does not delete associated rows. Application-level history handling remains to be implemented and validated.
+The contact fingerprint is unique. The `transfer_records.contact_id` foreign key is nullable and uses `ON DELETE SET NULL`, so deleting a contact does not delete associated rows. The `TransferRecord` model and `TransferRecordRepository` support persistent records independently of the UI. Automatic insertion from transfer events remains pending.
 
 See [schema.sql](src/main/resources/schema.sql) for the SQL definitions.
+
+### Transfer history repository
+
+`TransferRecord` is an immutable persistence snapshot. `TransferRecordRepository.insert(...)` stores a record and returns it with its generated database ID. `findAll()` retrieves records ordered by descending creation timestamp, then descending database ID for equal timestamps. UUIDs and enum names are stored as text. Timestamps are serialized using `Instant.toString()` and parsed using `Instant.parse()`.
+
+`startedAt` is the creation time of a transfer. `completedAt` is required for terminal states (`COMPLETED`, `REJECTED`, `FAILED`, `CANCELLED`) and must be null for non-terminal states. These consistency rules are enforced in Java, not by the SQL schema. A completed record must also account for all file bytes. A nullable contact ID preserves history when a contact is deleted.
+
+The current repository rejects duplicate transfer UUIDs through the database uniqueness constraint. It is not yet wired to the transfer lifecycle or the JavaFX history screen in this baseline.
 
 ### Contact management
 
@@ -118,7 +126,7 @@ mvn clean verify
 Run the persistence and contact tests:
 
 ```bash
-mvn "-Dtest=DatabaseTest,ContactRepositoryTest,ContactServiceImplTest,ContactValidatorTest" test
+mvn "-Dtest=DatabaseTest,ContactRepositoryTest,ContactServiceImplTest,ContactValidatorTest,TransferRecordTest,TransferRecordRepositoryTest" test
 ```
 
 Run configuration and logging tests:
@@ -136,6 +144,8 @@ The [GitHub Actions workflow](.github/workflows/ci.yml) uses Temurin JDK 21 on U
 - [Database data dictionary](docs/database/data-dictionary.md)
 - [Network protocol](docs/protocol.md)
 - [Architecture decisions](docs/decisions.md) — draft for team review; distinguish implemented behavior from proposals.
+- [M5/M7 Integration Contract](docs/integration/m5-m7-contract.md)
+- [M5 Validation Report](docs/testing/m5-validation-report.md)
 
 ## Current implementation status
 
@@ -143,8 +153,22 @@ The [GitHub Actions workflow](.github/workflows/ci.yml) uses Temurin JDK 21 on U
 - **Configuration and logging:** centralized configuration, database path and console logging are integrated.
 - **Network and cryptography:** TCP connections, message framing and cryptographic primitives exist as separate components.
 - **Transfers:** transfer models, filename validation, incoming transfer and file writer classes exist; the full encrypted transfer pipeline is not yet integrated into the UI.
-- **History:** the SQL table exists, but the transfer record model, repository and persistent history integration remain pending. The current UI history uses in-memory demonstration records.
+- **History:** the SQL table, transfer record model and repository are available. Automatic persistence and UI integration remain pending on this baseline. The current UI history uses in-memory demonstration records; its Clear History button only clears that list.
 - **Integration:** the configured listening port is not yet connected to a running listener in `MainApp`. Cross-module contracts and end-to-end security must be validated before claiming a complete encrypted file transfer application.
+
+## Pending M5 integrations
+
+The following work is reported by M5 on separate draft pull requests. It is not part of the reviewed baseline and should not be treated as available on `develop` until merged and verified.
+
+| Ticket | Branch | Reported status |
+| --- | --- | --- |
+| M5-18 | `feature/M5-18-transfer-history` | Terminal-event listener and idempotent persistence implemented on the feature branch; runtime integration and joint M5/M7 tests pending |
+| M5-EX01 | `feature/M5-EX01-clear-transfer-history` | Persistent history deletion and UI confirmation implemented and locally validated; merge pending |
+| M5-EX02 | `feature/M5-EX02-remove-simulations` | Simulation cleanup published in draft; remaining UI and real-service integration handed over to M6 |
+
+M7 has confirmed the intended listener contract: a concrete `TransferService` will register and notify listeners on state changes, including all four terminal states. Runtime wiring must register `TransferHistoryListener` with that service. The timestamp lifecycle agreed by M5/M7 remains unchanged.
+
+The current baseline declares `TransferService` as an interface only. End-to-end transfer execution, listener delivery and automatic SQLite history persistence must still be validated together. Do not interpret the existing demo controls as evidence of real encrypted transfers.
 
 ## Development workflow
 

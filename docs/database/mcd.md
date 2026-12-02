@@ -47,8 +47,10 @@ flowchart LR
 5. La taille du fichier est positive ou nulle ; `bytes_done` est compris entre 0 et `file_size`.
 6. `direction` vaut `SEND` ou `RECEIVE`.
 7. `status` vaut `PENDING`, `AWAITING_ACCEPT`, `IN_PROGRESS`, `COMPLETED`, `REJECTED`, `FAILED` ou `CANCELLED`.
-8. `started_at` est obligatoire ; `completed_at` peut être absent.
+8. `started_at` représente la création du transfert et est obligatoire. Dans le modèle Java `TransferRecord`, `completed_at` est obligatoire pour un état terminal (`COMPLETED`, `REJECTED`, `FAILED`, `CANCELLED`) et absent pour les autres états. SQLite autorise NULL sans imposer cette relation.
 9. La suppression d'un contact conserve les transferts : leur association au contact devient nulle (`ON DELETE SET NULL`).
+
+10. Pour un transfert `COMPLETED`, le modèle Java exige `bytes_done = file_size` ; cette égalité conditionnelle n’est pas imposée par SQLite.
 
 ## Note de conception
 
