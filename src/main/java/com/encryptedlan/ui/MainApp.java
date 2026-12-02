@@ -7,6 +7,8 @@ import com.encryptedlan.contact.ContactService;
 import com.encryptedlan.contact.ContactServiceImpl;
 import com.encryptedlan.persistence.ContactRepository;
 import com.encryptedlan.persistence.Database;
+import com.encryptedlan.persistence.TransferRecord;
+import com.encryptedlan.persistence.TransferRecordRepository;
 import java.nio.file.Path;
 import java.sql.SQLException;
 import java.util.logging.Level;
@@ -35,6 +37,8 @@ import javafx.scene.Node;
 import javafx.scene.Scene;
 import javafx.scene.control.Alert;
 import javafx.scene.control.Button;
+import javafx.scene.control.ButtonBar;
+import javafx.scene.control.ButtonType;
 import javafx.scene.control.ComboBox;
 import javafx.scene.control.ContentDisplay;
 import javafx.scene.control.Hyperlink;
@@ -174,6 +178,7 @@ public class MainApp extends Application {
     private final ObservableList<Contact> contacts = FXCollections.observableArrayList();
 
     private ContactService contactService;
+    private TransferRecordRepository historyRepository;
 
     /**
      * Extractor => list fires change events when a transfer's status changes
@@ -182,15 +187,9 @@ public class MainApp extends Application {
     private final ObservableList<TransferItem> transfers = FXCollections.observableArrayList(
             t -> new Observable[] { t.statusProperty() });
 
-    private final ObservableList<HistoryRecord> history = FXCollections.observableArrayList(
-            new HistoryRecord(Direction.SEND, "Charlie (Workstation)", "project_blueprint.pdf", "18.4 MB",
-                    TransferStatus.COMPLETED, "10 mins ago"),
-            new HistoryRecord(Direction.RECEIVE, "Diana (Linux Server)", "kernel_headers.deb", "45.1 MB",
-                    TransferStatus.COMPLETED, "1 hour ago"),
-            new HistoryRecord(Direction.RECEIVE, "Unknown Peer (192.168.1.50)", "untrusted_script.sh", "2.1 KB",
-                    TransferStatus.REJECTED, "3 hours ago"),
-            new HistoryRecord(Direction.SEND, "Bob (ThinkPad)", "archive_raw.iso", "650 MB", TransferStatus.CANCELLED,
-                    "Yesterday"));
+    private final ObservableList<HistoryRecord> history = FXCollections.observableArrayList();
+    // Prototype events are visible for this session only, never written to the audit database.
+    private final List<HistoryRecord> simulatedHistory = new java.util.ArrayList<>();
 
     private String selectedFileName = "annual_report_confidential.pdf";
     private long selectedFileSize = (long) (14.2 * 1024 * 1024);
@@ -228,6 +227,8 @@ public class MainApp extends Application {
 
             // 4. Charger les contacts depuis SQLite
             contacts.setAll(contactService.list());
+            historyRepository = new TransferRecordRepository(database);
+            reloadHistory();
             LOGGER.info("Database initialized successfully.");
 
         } catch (SQLException e) {
@@ -405,6 +406,13 @@ public class MainApp extends Application {
     }
 
     private void showScreen(String key) {
+        if ("history".equals(key)) {
+            try {
+                reloadHistory();
+            } catch (SQLException ex) {
+                showHistoryError("Unable to load transfer history", ex);
+            }
+        }
         screens.forEach((k, node) -> {
             boolean on = k.equals(key);
             node.setVisible(on);
@@ -680,8 +688,8 @@ public class MainApp extends Application {
         if (t.getStatus() != TransferStatus.IN_PROGRESS)
             return;
         t.setStatus(TransferStatus.CANCELLED);
-        history.add(0, new HistoryRecord(t.direction, t.contactAlias, t.fileName,
-                fmtMb(t.fileSize) + " MB", TransferStatus.CANCELLED, "Just now"));
+        addSimulatedHistory(new HistoryRecord(t.direction, t.contactAlias, t.fileName,
+                fmtMb(t.fileSize) + " MB", TransferStatus.CANCELLED, "Simulated - just now"));
     }
 
     // --- Table cells bound to TransferItem properties (live updates) ---
@@ -1182,13 +1190,70 @@ public class MainApp extends Application {
     }
 
     // ========================================================= SCREEN: HISTORY
+    private void addSimulatedHistory(HistoryRecord record) {
+        simulatedHistory.add(0, record);
+        history.add(0, record);
+    }
+
+    private void reloadHistory() throws SQLException {
+        List<HistoryRecord> rows = new java.util.ArrayList<>(simulatedHistory);
+        for (TransferRecord record : historyRepository.findAll()) {
+            String alias = record.contactId() == null ? "Unknown / deleted contact"
+                    : contacts.stream()
+                            .filter(c -> c.id() == record.contactId().longValue())
+                            .map(Contact::alias)
+                            .findFirst().orElse("Unknown / deleted contact");
+            rows.add(new HistoryRecord(
+                    Direction.valueOf(record.direction().name()),
+                    alias, record.fileName(), fmtMb(record.fileSize()) + " MB",
+                    TransferStatus.valueOf(record.status().name()),
+                    (record.completedAt() != null ? record.completedAt() : record.startedAt()).toString()));
+        }
+        history.setAll(rows);
+    }
+
+    private void showHistoryError(String message, SQLException ex) {
+        LOGGER.log(Level.WARNING, message, ex);
+        Alert alert = new Alert(Alert.AlertType.ERROR);
+        alert.initOwner(stage);
+        alert.setTitle("Transfer History Error");
+        alert.setHeaderText(message);
+        alert.setContentText("Please try again. See the application log for details.");
+        alert.showAndWait();
+    }
+
     private Node buildHistoryScreen() {
         Button clear = new Button("Clear History");
         clear.getStyleClass().addAll("btn", "btn-ghost-danger");
-        clear.setOnAction(e -> history.clear());
+        clear.disableProperty().bind(Bindings.isEmpty(history));
+        clear.setOnAction(e -> {
+            ButtonType clearHistory = new ButtonType("Clear History", ButtonBar.ButtonData.OK_DONE);
+            Alert confirmation = new Alert(Alert.AlertType.CONFIRMATION,
+                    "This action cannot be undone. Your contacts and transferred files will not be deleted.",
+                    ButtonType.CANCEL, clearHistory);
+            confirmation.setTitle("Clear History");
+            confirmation.setHeaderText("Clear all transfer history?");
+            confirmation.initOwner(clear.getScene().getWindow());
+
+            Button confirmButton = (Button) confirmation.getDialogPane().lookupButton(clearHistory);
+            Button cancelButton = (Button) confirmation.getDialogPane().lookupButton(ButtonType.CANCEL);
+            confirmButton.setDefaultButton(false);
+            cancelButton.setDefaultButton(true);
+
+            if (confirmation.showAndWait().filter(clearHistory::equals).isPresent()) {
+                try {
+                    int deleted = historyRepository.deleteAll();
+                    simulatedHistory.clear();
+                    history.clear();
+                    LOGGER.info("Transfer history cleared: " + deleted + " persisted records.");
+                } catch (SQLException ex) {
+                    showHistoryError("Unable to clear transfer history", ex);
+                }
+            }
+        });
 
         HBox head = headerWithAction(header("Transfer Audit History", "F14 SQLite Store", "amber",
-                "Persisted TransferRecord entries written when state reaches terminal status."), clear);
+                "Persisted transfer records and session-only simulated events."), clear);
 
         TableView<HistoryRecord> table = new TableView<>(history);
         table.setColumnResizePolicy(TableView.CONSTRAINED_RESIZE_POLICY_ALL_COLUMNS);
@@ -1284,8 +1349,8 @@ public class MainApp extends Application {
                     sender.alias(), sender.fingerprint(), file, (long) (28.5 * 1048576), 0, 18.2));
             selectScreen("transfers");
         } else {
-            history.add(0, new HistoryRecord(Direction.RECEIVE, sender.alias(), file, "28.5 MB",
-                    TransferStatus.REJECTED, "Just now"));
+            addSimulatedHistory(new HistoryRecord(Direction.RECEIVE, sender.alias(), file, "28.5 MB",
+                    TransferStatus.REJECTED, "Simulated - just now"));
         }
     }
 
@@ -1365,8 +1430,8 @@ public class MainApp extends Application {
                 if (next >= t.fileSize) {
                     t.setBytesDone(t.fileSize);
                     t.setStatus(TransferStatus.COMPLETED);
-                    history.add(0, new HistoryRecord(t.direction, t.contactAlias, t.fileName,
-                            fmtMb(t.fileSize) + " MB", TransferStatus.COMPLETED, "Just now"));
+                    addSimulatedHistory(new HistoryRecord(t.direction, t.contactAlias, t.fileName,
+                            fmtMb(t.fileSize) + " MB", TransferStatus.COMPLETED, "Simulated - just now"));
                 } else {
                     t.setBytesDone(next);
                 }
