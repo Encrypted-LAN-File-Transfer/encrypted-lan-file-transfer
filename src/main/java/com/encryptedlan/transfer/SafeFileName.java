@@ -1,5 +1,7 @@
 package com.encryptedlan.transfer;
 
+import java.nio.CharBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -47,7 +49,7 @@ public final class SafeFileName {
     }
 
     /**
-     * Validates a file name received from a remote peer.
+     * Validates a file name received from a remote peer, including its UTF-8 encoding.
      *
      * @param remoteName the name announced by the peer
      * @return the validated name, normalized to Unicode NFC
@@ -61,7 +63,14 @@ public final class SafeFileName {
 
         String name = Normalizer.normalize(remoteName, Normalizer.Form.NFC);
 
-        if (name.getBytes(StandardCharsets.UTF_8).length > MAX_NAME_BYTES) {
+        int encodedSize;
+        try {
+            encodedSize = StandardCharsets.UTF_8.newEncoder()
+                    .encode(CharBuffer.wrap(name)).remaining();
+        } catch (CharacterCodingException malformedName) {
+            throw new TransferException("File name contains malformed Unicode", malformedName);
+        }
+        if (encodedSize > MAX_NAME_BYTES) {
             throw new TransferException(
                     "File name is longer than " + MAX_NAME_BYTES + " bytes");
         }
