@@ -2,7 +2,7 @@
 
 A Java desktop application under development for encrypted file transfers between peers on a local area network (LAN). The project combines a JavaFX interface, TCP networking, cryptographic primitives and local SQLite persistence.
 
-The current implementation supports persistent contact management. End-to-end encrypted transfer orchestration and persistent transfer history are not yet integrated into the interface.
+The current implementation supports persistent contact management and provides a SQLite persistence layer for transfer history. Automatic history recording is implemented on the M5 side (M5-18); integration with the concrete transfer service and the JavaFX history screen remains pending.
 
 ## Technology stack
 
@@ -39,7 +39,7 @@ src/
 │   │   ├── contact/      # Contact model, validation and services
 │   │   ├── crypto/       # Cryptographic primitives
 │   │   ├── network/      # TCP connections and message framing
-│   │   ├── persistence/  # SQLite initialization and contact repository
+│   │   ├── persistence/  # SQLite initialization, contact and transfer history repositories
 │   │   ├── transfer/     # Transfer model and incoming file handling
 │   │   └── ui/           # JavaFX interface
 │   └── resources/
@@ -51,7 +51,7 @@ src/
 
 ## Database and persistence
 
-The application stores contacts in a local SQLite database. By default, the database file is `data/encrypted-lan.db`, relative to the application's working directory.
+The application stores contacts and provides storage for transfer history in a local SQLite database. By default, the database file is `data/encrypted-lan.db`, relative to the application's working directory.
 
 At startup, `MainApp` loads the configuration, creates a `Database` instance, initializes the schema and constructs `ContactRepository` and `ContactServiceImpl`. The contact list is then loaded from SQLite. The database directory is created automatically when needed.
 
@@ -62,10 +62,10 @@ The persistence layer uses JDBC with one connection per operation. Connections e
 | Table | Purpose | Current usage |
 | --- | --- | --- |
 | `contacts` | Contact ID, alias, public key, fingerprint, host and port | Persistent contact management |
-| `transfer_records` | Transfer ID, optional contact ID, file metadata, progress, direction, status and timestamps | Schema available; repository and history integration pending |
+| `transfer_records` | Transfer ID, optional contact ID, file metadata, progress, direction, status and timestamps | Model and repository available; automatic runtime integration pending |
 | `schema_version` | Applied schema version and timestamp | Initial version recorded |
 
-The contact fingerprint is unique. The `transfer_records.contact_id` foreign key is nullable and uses `ON DELETE SET NULL`, so deleting a contact does not delete associated rows. Application-level history handling remains to be implemented and validated.
+The contact fingerprint is unique. The `transfer_records.contact_id` foreign key is nullable and uses `ON DELETE SET NULL`, so deleting a contact does not delete associated rows. The history repository supports persistent transfer records. M5-18 also handles contacts deleted before a terminal transfer is recorded, according to the current M5 implementation status; runtime integration remains to be validated.
 
 See [schema.sql](src/main/resources/schema.sql) for the SQL definitions.
 
@@ -86,6 +86,52 @@ The current `.pub` importer expects a Base64-encoded X.509 public key and ignore
 5. Remove the test contact, restart and verify that it no longer appears.
 
 Use test contacts and public keys only. Do not commit local database files or private keys. The repository ignores common SQLite database files and WAL/SHM sidecars. The SQLite database itself is not configured for encryption at rest.
+
+### Automatic transfer history (M5-18)
+
+`TransferHistoryListener` is responsible for recording transfers in SQLite when they reach a terminal status, using `TransferRecord` and `TransferRecordRepository`.
+
+Supported terminal statuses:
+
+- `COMPLETED`
+- `REJECTED`
+- `FAILED`
+- `CANCELLED`
+
+The M5 implementation is designed to provide the following behavior:
+
+- Non-terminal transfers and progress notifications do not create history records.
+- Repeated notifications for the same transfer ID do not create duplicate records. The repository uses `insertIfAbsent()` with a conflict rule targeting the unique transfer ID.
+- History is preserved when a contact is deleted, including when the contact is removed before the transfer is recorded.
+- Database errors are logged rather than silently ignored.
+
+#### Integration with M7
+
+Register the listener with the concrete `TransferService` instance at service initialization, using the existing initialized database:
+
+```java
+TransferRecordRepository historyRepository =
+        new TransferRecordRepository(database);
+
+TransferHistoryListener historyListener =
+        new TransferHistoryListener(historyRepository);
+
+transferService.addListener(historyListener);
+```
+
+Unregister the listener when it is no longer needed:
+
+```java
+transferService.removeListener(historyListener);
+```
+
+This is an integration example, not an existing application startup configuration. As of the M5-18 review, only the `TransferService` interface was found in `develop` and the three inspected M7 feature branches. Registration with the concrete service and end-to-end validation remain pending.
+
+#### Validation
+
+Run `mvn clean verify` to check the persistence implementation and existing tests. Once M7 integration is available, verify that a real transfer in each terminal state produces exactly one SQLite history record, that repeated notifications do not create duplicates, and that saved records survive an application restart. Verify the deleted-contact case as well.
+
+The JavaFX history screen still uses in-memory demonstration records. Persistent history display and complete history deletion are not delivered by M5-18; they require further integration and development.
 
 ## Application configuration
 
@@ -121,6 +167,12 @@ Run the persistence and contact tests:
 mvn "-Dtest=DatabaseTest,ContactRepositoryTest,ContactServiceImplTest,ContactValidatorTest" test
 ```
 
+Run the transfer record and repository tests:
+
+```bash
+mvn "-Dtest=TransferRecordTest,TransferRecordRepositoryTest" test
+```
+
 Run configuration and logging tests:
 
 ```bash
@@ -143,7 +195,7 @@ The [GitHub Actions workflow](.github/workflows/ci.yml) uses Temurin JDK 21 on U
 - **Configuration and logging:** centralized configuration, database path and console logging are integrated.
 - **Network and cryptography:** TCP connections, message framing and cryptographic primitives exist as separate components.
 - **Transfers:** transfer models, filename validation, incoming transfer and file writer classes exist; the full encrypted transfer pipeline is not yet integrated into the UI.
-- **History:** the SQL table exists, but the transfer record model, repository and persistent history integration remain pending. The current UI history uses in-memory demonstration records.
+- **History:** the SQL table, transfer record model and repository are available. The M5-18 listener implementation and unit tests are reported complete on the M5 feature branch. Registration with the concrete M7 service, end-to-end validation and persistent JavaFX history display remain pending. Complete history deletion is planned as a separate task.
 - **Integration:** the configured listening port is not yet connected to a running listener in `MainApp`. Cross-module contracts and end-to-end security must be validated before claiming a complete encrypted file transfer application.
 
 ## Development workflow
