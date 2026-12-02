@@ -144,9 +144,9 @@ The word “recommended” is not team approval. Define ACK behavior on reject/c
 
 Receiver must validate remote metadata with `SafeFileName`, resolve locally within user-selected folder, avoid overwrite even with concurrent arrivals, and ensure partially received files are not treated as complete. `SafeFileName.resolveInside` chooses a candidate but **does not create it**. Final destination reservation/move must not silently replace existing files. Broken symlinks are considered occupied.
 
-SQLite v1 `transfer_records` stores UUID as TEXT, contact FK as nullable INTEGER, `file_size`, `bytes_done`, direction and status, mandatory `started_at` TEXT and optional `completed_at` TEXT. **Implementation discrepancy:** current `Transfer.startedAt` is null until `IN_PROGRESS`, while M5 proposed it should mean creation time in `PENDING`. Change model or write policy only after joint approval; proposed datetime storage format is ISO-8601 UTC.
+SQLite v1 `transfer_records` stores UUID as TEXT, contact FK as nullable INTEGER, `file_size`, `bytes_done`, direction and status, mandatory `started_at` TEXT and optional `completed_at` TEXT. As implemented in #46 for #43, `Transfer.startedAt` is initialized at creation in `PENDING` and is immutable. `completedAt` is set on entry to a terminal state. The repository writes both timestamps as ISO-8601 UTC strings.
 
-Current public `TransferService.sendFile(Path,String)` conflicts with numeric `Long contactId` in `Transfer`, `Contact.id` and SQLite. M5 proposes numeric ID, but **the interface has not been updated** in this archive.
+`Transfer` and `TransferRecord` represent the optional numeric contact ID as `Long`, `Contact.id()` returns a primitive `long`, and SQLite stores a nullable INTEGER foreign key for a transfer record. The public method remains `TransferService.sendFile(Path, String)`. Its proposed numeric parameter and unknown-contact behavior await D-01.
 
 ## 10. Parser and state-machine obligations — PROPOSED tests
 

@@ -18,7 +18,7 @@
 | Crypto | `KeyPairManager`, `Fingerprint`, `SessionKey`, `AesGcmChunkCipher` | Crypto primitives exist; **peer authentication, key exchange, nonce derivation and secure session integration are not established by these classes**. |
 | M5 contacts | `Contact`, `ContactService`, `ContactServiceImpl`, `ContactRepository` | Contact identity and address book. |
 | M5 persistence | `Database`, `schema.sql`, `ContactRepository`, `TransferRecord`, `TransferRecordRepository` | SQLite initialization, contacts persistence, transfer history storage and retention after contact deletion. Automatic history insertion is developed on the M5-18 draft branch; runtime integration is pending. |
-| M7 transfer | `Transfer`, `TransferStatus`, `SafeFileName`, `TransferException`, `TransferService` and `TransferListener` interfaces | Transfer state, file-name safety; **no `TransferServiceImpl`, file receiver/writer, payload codec or end-to-end pipeline**. |
+| M7 transfer | `Transfer`, `TransferStatus`, `SafeFileName`, `IncomingTransfer`, `IncomingFileWriter`, `TransferException`, and the `TransferService` and `TransferListener` interfaces | Transfer state, safe file names and local reception. Service implementation, payload codec and end-to-end wiring are pending. |
 | UI | `MainApp` | UI exists; transfer/contact demo data and simulated actions are present; not evidence of end-to-end integration. |
 
 **IMPLEMENTED:** The M1 connection limit is **10 connections total** (incoming + outgoing) per `NetworkServiceImp` instance, through a shared `ConnectionLimiter`. The configurable limiter default is also 10. An established connection is not the same as an active transfer; **no global maximum concurrent transfers is implemented**. M1 sets a 5,000 ms connect timeout and a 30,000 ms socket-read timeout on its outgoing sockets. Incoming timeout behavior must not be assumed equivalent without further review.
@@ -120,7 +120,9 @@ The complete `mvn clean verify` was reported successful by M5 following implemen
 
 **IMPLEMENTED:** `SafeFileName.validate` normalizes to NFC and rejects null/empty names, names over 255 UTF-8 bytes, traversal or separators, control and bidirectional-control characters, forbidden Windows characters and Windows device names including superscript variants. `resolveInside` chooses a lexical child of the user-selected destination directory, includes collision suffixes (with UTF-8-aware stem shortening), and counts dangling symlinks as occupied (`NOFOLLOW_LINKS`). A user-selected directory symlink may be followed deliberately.
 
-**NOT IMPLEMENTED:** The receiver must still reserve/create the target without overwriting an existing entry (for example `CREATE_NEW` for a staging file and no replacement for the final destination), defend against selection-vs-creation races, reject unsafe inbound metadata before writing, and securely clean up partial transfers. A safe *path suggestion* does not itself guarantee a safe *write*. Target-directory changes and cross-filesystem rename behavior require integration tests.
+**IMPLEMENTED:** `IncomingTransfer` consumes consecutive plaintext chunk indices starting at zero. `IncomingFileWriter` stages those bytes in the destination directory and checks the total before creating the final hard link. The hard link claims the final name without replacing an existing entry and requires filesystem support. Closing the writer removes the temporary link. See #34, #35, and #36.
+
+**OPEN:** The transfer pipeline still needs authenticated inbound metadata, a source of authenticated chunks, and integration coverage for the selected directory and concurrent receives.
 
 **OPEN:** Windows long absolute paths beyond the filename component are handled by OS/JVM I/O outcomes; the 255-byte name limit is not a global path-length guarantee.
 
