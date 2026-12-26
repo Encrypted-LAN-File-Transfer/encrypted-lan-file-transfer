@@ -1,5 +1,7 @@
 package com.encryptedlan.transfer;
 
+import static com.encryptedlan.transfer.TestPayloadCodec.codeOf;
+import static com.encryptedlan.transfer.TestPayloadCodec.idBytes;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -29,8 +31,6 @@ import java.lang.reflect.Proxy;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
-import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.spec.MGF1ParameterSpec;
@@ -357,7 +357,7 @@ class IncomingConnectionHandlerTest {
         IncomingOfferVerifier verifier = new IncomingOfferVerifier(contacts(), recipient,
                 new TransferReplayGuard(Clock.systemUTC(), Duration.ofMinutes(5), 100),
                 new CryptoServiceImpl());
-        return new IncomingConnectionHandler(service, verifier, new TestCodec(), timeout);
+        return new IncomingConnectionHandler(service, verifier, new TestPayloadCodec(), timeout);
     }
 
     /** Only the lookup used by the handler answers. The sender is the only contact. */
@@ -409,19 +409,10 @@ class IncomingConnectionHandlerTest {
         }
     }
 
-    private static byte[] idBytes(UUID id) {
-        return ByteBuffer.allocate(16).putLong(id.getMostSignificantBits())
-                .putLong(id.getLeastSignificantBits()).array();
-    }
-
-    private static int codeOf(byte[] payload) {
-        return ByteBuffer.wrap(payload).getInt(16);
-    }
-
     /** The other computer: signs, encrypts and sends a file. */
     private final class Sender implements AutoCloseable {
         private final UUID id = UUID.randomUUID();
-        private final TestCodec codec = new TestCodec();
+        private final TestPayloadCodec codec = new TestPayloadCodec();
         private final CryptoServiceImpl crypto = new CryptoServiceImpl();
         private final byte[] content;
         private final byte[] offer;
@@ -484,8 +475,7 @@ class IncomingConnectionHandlerTest {
             int start = index * CHUNK;
             byte[] encrypted = crypto.encryptChunk(id, index,
                     Arrays.copyOfRange(content, start, Math.min(start + CHUNK, content.length)));
-            return ByteBuffer.allocate(20 + encrypted.length).put(idBytes(id)).putInt(index)
-                    .put(encrypted).array();
+            return codec.encodeChunk(id, index, encrypted);
         }
 
         private void sendChunk(int index) throws Exception {
@@ -503,58 +493,6 @@ class IncomingConnectionHandlerTest {
             ack.close();
             crypto.removeContext(id);
             connection.close();
-        }
-    }
-
-    /** The formats agreed in issue #63. To be replaced by the M2 codecs. */
-    private static final class TestCodec implements ReceivePayloadCodec {
-        @Override
-        public byte[] encodeAccept(UUID id) {
-            return idBytes(id);
-        }
-
-        @Override
-        public byte[] encodeReject(UUID id, int reasonCode) {
-            return ByteBuffer.allocate(20).put(idBytes(id)).putInt(reasonCode).array();
-        }
-
-        @Override
-        public byte[] encodeError(UUID id, int errorCode, String message) {
-            byte[] text = message.getBytes(StandardCharsets.UTF_8);
-            return ByteBuffer.allocate(24 + text.length).put(idBytes(id)).putInt(errorCode)
-                    .putInt(text.length).put(text).array();
-        }
-
-        @Override
-        public FileChunk decodeChunk(byte[] payload) throws IOException {
-            require(payload.length > 36);
-            ByteBuffer buffer = ByteBuffer.wrap(payload);
-            UUID id = new UUID(buffer.getLong(), buffer.getLong());
-            int index = buffer.getInt();
-            return new FileChunk(id, index, Arrays.copyOfRange(payload, 20, payload.length));
-        }
-
-        @Override
-        public UUID decodeComplete(byte[] payload) throws IOException {
-            require(payload.length == 16);
-            ByteBuffer buffer = ByteBuffer.wrap(payload);
-            return new UUID(buffer.getLong(), buffer.getLong());
-        }
-
-        @Override
-        public TransferError decodeError(byte[] payload) throws IOException {
-            require(payload.length >= 24);
-            ByteBuffer buffer = ByteBuffer.wrap(payload);
-            UUID id = new UUID(buffer.getLong(), buffer.getLong());
-            int code = buffer.getInt();
-            require(code >= 1 && code <= 4 && buffer.getInt() == buffer.remaining());
-            return new TransferError(id, code);
-        }
-
-        private static void require(boolean valid) throws IOException {
-            if (!valid) {
-                throw new IOException("Invalid payload");
-            }
         }
     }
 }

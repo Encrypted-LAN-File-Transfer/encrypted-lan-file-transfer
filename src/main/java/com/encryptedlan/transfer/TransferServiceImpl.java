@@ -4,22 +4,24 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
- * Coordinates local incoming transfers and notifies listeners.
+ * Coordinates incoming and outgoing transfers and notifies listeners.
  *
- * <p>Once an offer is registered, this service owns its state changes. Listeners receive
+ * <p>Once a transfer is registered, this service owns its state changes. Listeners receive
  * frozen copies, in order, on one thread owned by this service. A slow listener therefore
- * delays later events but never blocks the thread that receives the file.</p>
+ * delays later events but never blocks the thread that moves the file.</p>
  *
  * <p>The application must call {@link #close()} when it stops, before it closes the
  * resources used by the listeners.</p>
@@ -33,30 +35,39 @@ public final class TransferServiceImpl implements TransferService, AutoCloseable
      * Tells the connection of a transfer about decisions and endings. Both methods run
      * under the transfer lock, so they must return at once and must not call the service.
      */
-    interface IncomingPeer {
-        void accepted();
+    interface TransferPeer {
+        /** The local user accepted an incoming offer. */
+        default void accepted() {
+        }
 
         void ended(TransferStatus status, boolean serviceClosing);
     }
 
-    private static final IncomingPeer NO_PEER = new IncomingPeer() {
-        @Override
-        public void accepted() {
-        }
+    /** The connection of an outgoing transfer. */
+    interface OutgoingPeer extends TransferPeer {
+        /** Starts the work on another thread. Called once, after the registration. */
+        void start();
+    }
 
-        @Override
-        public void ended(TransferStatus status, boolean serviceClosing) {
-        }
+    /** Creates the connection of each outgoing transfer. */
+    interface FileSender {
+        /** Finds the contact, without any network access. */
+        OutgoingPeer prepare(Transfer transfer, long contactId);
+    }
+
+    private static final TransferPeer NO_PEER = (status, serviceClosing) -> {
     };
 
     /** A registered transfer. Its monitor protects every state change. */
     private static final class Entry {
         private final Transfer transfer;
-        private final IncomingPeer peer;
+        private final TransferPeer peer;
+        private final OutgoingTransfer outgoing;
         private IncomingTransfer incoming;
 
-        private Entry(Transfer transfer, IncomingPeer peer) {
+        private Entry(Transfer transfer, OutgoingTransfer outgoing, TransferPeer peer) {
             this.transfer = transfer;
+            this.outgoing = outgoing;
             this.peer = peer;
         }
     }
@@ -65,6 +76,7 @@ public final class TransferServiceImpl implements TransferService, AutoCloseable
     private final CopyOnWriteArrayList<TransferListener> listeners = new CopyOnWriteArrayList<>();
     private final CopyOnWriteArrayList<Runnable> closeActions = new CopyOnWriteArrayList<>();
     private final ExecutorService eventExecutor;
+    private volatile FileSender fileSender;
     private volatile boolean closed;
 
     public TransferServiceImpl() {
@@ -91,9 +103,98 @@ public final class TransferServiceImpl implements TransferService, AutoCloseable
     }
 
     @Override
-    public Transfer sendFile(Path file, String contactId) {
-        throw new UnsupportedOperationException(
-                "Sending needs the network and crypto integration, which is not available yet");
+    public Transfer sendFile(Path file, long contactId) {
+        Objects.requireNonNull(file, "file");
+        FileSender sender = fileSender;
+        if (sender == null) {
+            throw new TransferException("Sending is not configured");
+        }
+
+        OutgoingTransfer outgoing;
+        try {
+            outgoing = new OutgoingTransfer(file, contactId);
+        } catch (IOException | IllegalArgumentException | SecurityException e) {
+            throw new TransferException("Could not prepare the file to send", e);
+        }
+
+        Transfer transfer = outgoing.getTransfer();
+        try {
+            OutgoingPeer peer = sender.prepare(transfer, contactId);
+            Transfer copy = transfer.frozenCopy();
+            register(new Entry(transfer, outgoing, peer));
+            peer.start();
+            return copy;
+        } catch (RuntimeException e) {
+            closeFile(outgoing);
+            throw e;
+        }
+    }
+
+    /** Sets how files are sent. Without it, {@link #sendFile} is refused. */
+    void useFileSender(FileSender sender) {
+        fileSender = Objects.requireNonNull(sender, "sender");
+    }
+
+    /** The peer has received the offer. */
+    void offerSent(UUID transferId) {
+        update(transferId, entry -> {
+            entry.outgoing.offered();
+            queueStatus(entry.transfer);
+        });
+    }
+
+    /** The peer accepted the offer. */
+    void sendAccepted(UUID transferId) {
+        update(transferId, entry -> {
+            entry.outgoing.accepted();
+            queueStatus(entry.transfer);
+        });
+    }
+
+    /** The peer refused the offer. */
+    void sendRejected(UUID transferId) {
+        update(transferId, entry -> {
+            try {
+                entry.outgoing.rejected();
+            } catch (IOException e) {
+                LOGGER.log(Level.WARNING, "Could not close a file", e);
+            }
+            finished(entry);
+        });
+    }
+
+    /** Reads the next chunk to send, or returns empty at the end of the file. */
+    Optional<OutgoingTransfer.Chunk> nextChunk(UUID transferId) {
+        AtomicReference<Optional<OutgoingTransfer.Chunk>> chunk = new AtomicReference<>();
+        update(transferId, entry -> {
+            try {
+                chunk.set(entry.outgoing.nextChunk());
+            } catch (IOException e) {
+                throw failed(entry, "Could not read the file", e);
+            }
+        });
+        return chunk.get();
+    }
+
+    /** Counts a chunk after it was sent. */
+    void chunkSent(UUID transferId, int chunkIndex) {
+        update(transferId, entry -> {
+            entry.outgoing.chunkSent(chunkIndex);
+            queueProgress(entry.transfer);
+        });
+    }
+
+    /** Completes a sent file. The caller must have verified the final ACK first. */
+    void confirmSend(UUID transferId) {
+        update(transferId, entry -> {
+            try {
+                entry.outgoing.confirmed();
+            } catch (IOException e) {
+                // The transfer is complete. Only the cleanup failed.
+                LOGGER.log(Level.WARNING, "Could not close a file", e);
+            }
+            finished(entry);
+        });
     }
 
     /** Registers an incoming offer and tells listeners that it awaits a decision. */
@@ -101,7 +202,7 @@ public final class TransferServiceImpl implements TransferService, AutoCloseable
         registerOffer(transfer, NO_PEER);
     }
 
-    void registerOffer(Transfer transfer, IncomingPeer peer) {
+    void registerOffer(Transfer transfer, TransferPeer peer) {
         Objects.requireNonNull(transfer, "transfer");
         Objects.requireNonNull(peer, "peer");
         if (transfer.getDirection() != Direction.RECEIVE
@@ -109,7 +210,11 @@ public final class TransferServiceImpl implements TransferService, AutoCloseable
             throw new IllegalArgumentException("Expected an incoming transfer awaiting acceptance");
         }
 
-        Entry entry = new Entry(transfer, peer);
+        register(new Entry(transfer, null, peer));
+    }
+
+    private void register(Entry entry) {
+        Transfer transfer = entry.transfer;
         synchronized (entry) {
             if (transfers.putIfAbsent(transfer.getId(), entry) != null) {
                 throw new TransferException("Transfer already registered: " + transfer.getId());
@@ -127,6 +232,7 @@ public final class TransferServiceImpl implements TransferService, AutoCloseable
     public void acceptTransfer(UUID transferId, Path destination) {
         Objects.requireNonNull(destination, "destination");
         update(transferId, entry -> {
+            requireIncoming(entry);
             requireStatus(entry, TransferStatus.AWAITING_ACCEPT);
             try {
                 entry.incoming = new IncomingTransfer(entry.transfer, destination);
@@ -141,6 +247,7 @@ public final class TransferServiceImpl implements TransferService, AutoCloseable
     @Override
     public void rejectTransfer(UUID transferId) {
         update(transferId, entry -> {
+            requireIncoming(entry);
             requireStatus(entry, TransferStatus.AWAITING_ACCEPT);
             entry.transfer.moveTo(TransferStatus.REJECTED);
             finished(entry);
@@ -150,11 +257,19 @@ public final class TransferServiceImpl implements TransferService, AutoCloseable
     @Override
     public void cancelTransfer(UUID transferId) {
         update(transferId, entry -> {
-            if (entry.incoming == null) {
+            if (entry.outgoing == null && entry.incoming == null) {
                 entry.transfer.moveTo(TransferStatus.CANCELLED);
             } else {
                 try {
-                    entry.incoming.cancel();
+                    if (entry.incoming != null) {
+                        entry.incoming.cancel();
+                    } else {
+                        if (entry.transfer.getStatus() == TransferStatus.PENDING) {
+                            // The agreed states have no direct step from PENDING to CANCELLED.
+                            entry.outgoing.offered();
+                        }
+                        entry.outgoing.cancel();
+                    }
                 } catch (IOException | SecurityException e) {
                     // The transfer is already cancelled. Only the cleanup failed.
                     LOGGER.log(Level.WARNING, "Could not clean up a cancelled transfer", e);
@@ -174,8 +289,7 @@ public final class TransferServiceImpl implements TransferService, AutoCloseable
             } catch (IOException e) {
                 throw failed(entry, "Could not receive the file", e);
             }
-            Transfer copy = entry.transfer.frozenCopy();
-            queue(listener -> listener.onProgress(copy));
+            queueProgress(entry.transfer);
         });
     }
 
@@ -200,13 +314,15 @@ public final class TransferServiceImpl implements TransferService, AutoCloseable
     }
 
     /** Same, but only if the transfer belongs to this peer. A null peer matches any transfer. */
-    void failTransfer(UUID transferId, IncomingPeer peer, String message) {
+    void failTransfer(UUID transferId, TransferPeer peer, String message) {
         Objects.requireNonNull(message, "message");
         update(transferId, entry -> {
             if (peer != null && entry.peer != peer) {
                 throw new TransferException("The transfer belongs to another connection");
             }
-            if (entry.incoming == null) {
+            if (entry.outgoing != null) {
+                closeFile(entry.outgoing);
+            } else if (entry.incoming == null) {
                 entry.transfer.moveTo(TransferStatus.FAILED);
             } else {
                 try {
@@ -225,7 +341,7 @@ public final class TransferServiceImpl implements TransferService, AutoCloseable
     }
 
     /**
-     * Fails every unfinished transfer, removes its temporary file, closes the incoming
+     * Fails every unfinished transfer, removes its temporary file, closes the
      * connections, and waits a few seconds for listeners to receive the last events. Call it
      * after {@code NetworkService.stop()}. Do not call it from a listener.
      */
@@ -265,6 +381,21 @@ public final class TransferServiceImpl implements TransferService, AutoCloseable
         }
     }
 
+    private static void requireIncoming(Entry entry) {
+        if (entry.transfer.getDirection() != Direction.RECEIVE) {
+            throw new TransferException("Only the receiver can accept or reject a transfer");
+        }
+    }
+
+    /** Releases the file. A transfer that is not finished becomes FAILED. */
+    private static void closeFile(OutgoingTransfer outgoing) {
+        try {
+            outgoing.close();
+        } catch (IOException e) {
+            LOGGER.log(Level.WARNING, "Could not close a file", e);
+        }
+    }
+
     private static void requireStatus(Entry entry, TransferStatus expected) {
         TransferStatus actual = entry.transfer.getStatus();
         if (actual != expected) {
@@ -288,6 +419,11 @@ public final class TransferServiceImpl implements TransferService, AutoCloseable
     private void queueStatus(Transfer transfer) {
         Transfer copy = transfer.frozenCopy();
         queue(listener -> listener.onStatusChanged(copy));
+    }
+
+    private void queueProgress(Transfer transfer) {
+        Transfer copy = transfer.frozenCopy();
+        queue(listener -> listener.onProgress(copy));
     }
 
     // Called while holding the entry's monitor, so events keep the order of the changes.

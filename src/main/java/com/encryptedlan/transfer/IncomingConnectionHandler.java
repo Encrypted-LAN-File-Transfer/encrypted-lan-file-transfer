@@ -6,7 +6,7 @@ import com.encryptedlan.network.PeerConnection;
 import com.encryptedlan.network.framing.Message;
 import com.encryptedlan.network.framing.MessageType;
 import com.encryptedlan.transfer.IncomingOfferVerifier.VerifiedOffer;
-import com.encryptedlan.transfer.TransferServiceImpl.IncomingPeer;
+import com.encryptedlan.transfer.TransferServiceImpl.TransferPeer;
 import java.io.IOException;
 import java.net.SocketTimeoutException;
 import java.nio.file.Path;
@@ -105,7 +105,7 @@ public final class IncomingConnectionHandler {
         }
     }
 
-    private final class Connection implements IncomingPeer {
+    private final class Connection implements TransferPeer {
 
         private final PeerConnection peer;
         // Sends in order, away from the reader and from the thread that decides.
