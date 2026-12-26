@@ -1,0 +1,210 @@
+# M3 / M4 / M2 / M7 — signed offer and final ACK proposal
+
+**Status: PROPOSED, NOT APPROVED OR CONNECTED TO THE NETWORK.** Updated 2026-12-26.
+
+This document makes the remaining Crypto decisions reviewable for issues
+[#59](https://github.com/Encrypted-LAN-File-Transfer/encrypted-lan-file-transfer/issues/59)
+and [#63](https://github.com/Encrypted-LAN-File-Transfer/encrypted-lan-file-transfer/issues/63).
+It supplements, and does not silently replace, `docs/protocol.md` or `docs/decisions.md`.
+The local reference classes are in `com.encryptedlan.transfer.protocol`.
+No M2 codec, M4 facade or M7 service was changed to adopt this proposal.
+
+## Already agreed versus proposed
+
+The shared chunk implementation is M4's `CryptoService` / `CryptoServiceImpl`,
+with `ChunkMetadata` and `CryptoContext`, from #47. The duplicate M3 chunk manager
+has been removed from #39. M4 confirmed that common base in #63.
+
+Existing common chunk layout:
+
+- `FILE_CHUNK`: UUID16 | nonnegative int32 index | ciphertext followed by GCM tag16.
+- Nonce: random per-transfer prefix4 | index widened to int64, big-endian.
+- AAD: UUID16 | index int64, big-endian | last byte (0 or 1).
+- The last flag comes from authenticated file size and chunk size.
+- M7 handles ordering, total size, publication and transfer states.
+
+M2/M7 confirmed offer business fields and chunk size 65536 in #63. **The extra
+offer fields, complete OAEP profile, timestamp units, signature domain, ACK bytes
+and reserved ACK nonce below are new proposals requiring joint confirmation.**
+
+Earlier threads contain conflicting proposals: #19 discussed JSON and #37 an
+unauthenticated UUID-only ACK; the newer #59/#63 discussion calls for binary
+payloads and an authenticated ACK. This proposal follows that newer direction,
+without treating the precise cryptographic bytes as already approved. #29 and
+the existing decision log also leave a whole-file SHA-256 digest open. This v1
+candidate does not include a file digest; if the team requires one, it must be
+included in the authenticated metadata with its computation/publication rules
+agreed before the format is frozen. The ACK's header digest is **not** a file hash.
+
+## 1. Proposed signed TRANSFER_OFFER v1
+
+Keep the existing TCP framing: TYPE byte | payload length int32 BE | payload.
+All numbers below are big-endian. UUID means most-significant long followed by
+least-significant long, not the textual UUID. No Java object serialization.
+
+| Payload field | Bytes | Constraint |
+| --- | ---: | --- |
+| transferId | 16 | UUID, new for every attempted transfer |
+| fileNameLength | 4 | int32, 1..255 UTF-8 bytes |
+| fileName | N | strict UTF-8, already NFC, validated with M7 SafeFileName |
+| fileSize | 8 | nonnegative int64 plaintext size |
+| chunkSize | 4 | int32, exactly 65536 |
+| cryptoVersion | 1 | unsigned byte, exactly 1 |
+| senderFingerprint | 32 | SHA-256 of sender X.509 SPKI public-key encoding |
+| recipientFingerprint | 32 | SHA-256 of recipient X.509 SPKI public-key encoding |
+| signedTimestamp | 8 | signed int64 Unix epoch milliseconds |
+| noncePrefix | 4 | generated once with SecureRandom |
+| wrappedAesKey | 384 | RSA-3072 OAEP ciphertext |
+| signature | 384 | SHA256withRSA signature |
+
+Total payload size: **877 + N bytes**, from 878 to 1132. Unsigned fields occupy
+493 + N bytes. File size must need at most 2^31 chunks, so every wire index fits
+the existing nonnegative Java `int` range. Empty files have zero chunks and still
+require successful publication and a final ACK.
+
+Sign exactly:
+
+```text
+ASCII("ELAN-OFFER") | 0x00 | all payload fields above except signature
+```
+
+The domain prefix is not sent separately. Its hex is `454c414e2d4f4646455200`.
+The fixed field order and strict canonical name prevent multiple encodings of
+the same signed metadata. Reject invalid UTF-8, non-NFC names, unknown versions,
+invalid sizes, truncated fields and trailing bytes. Do not normalize incoming
+signed data and then verify different bytes.
+
+Proposed fixed v1 algorithms: RSA-3072; `SHA256withRSA`; RSA-OAEP SHA-256 with
+**MGF1-SHA256 and an empty PSpecified label**; fresh AES-256 key per transfer;
+AES-GCM with 128-bit tags. Pin the OAEP parameters locally with
+`OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256,
+PSource.PSpecified.DEFAULT)`; do not negotiate them from an unverified message or
+fall back to provider defaults. The low-level `RsaOaepKeyWrapper` still requires
+explicit parameters; the header codec does not configure that primitive.
+
+### Receiver order and ownership
+
+1. M2 bounds the TCP frame and decodes the chosen offer payload contract.
+2. `TransferHeaderAuthenticator.verify(payload, trustedSender, localRecipient,
+   sharedReplayGuard)` checks canonical parsing, both fingerprints, signature,
+   timestamp freshness and replay protection. `trustedSender` must come from a
+   separately verified/pinned contact, not a public key supplied by this offer.
+3. Unwrap `header.wrappedKey()` using the local private key and the pinned v1
+   OAEP profile. Any failure ends this attempt without registering a context.
+4. Call the one shared M4 `initContext(id, key, header.noncePrefix(),
+   header.fileSize(), header.chunkSize())`. The key must match the offer exactly.
+5. M7 separately obtains user acceptance, binds this transfer to the expected
+   peer/connection and handles files. Verification does not grant user consent.
+6. For every chunk, validate the transfer/connection, then call
+   `decryptChunk(UUID, int, byte[])` before giving plaintext to M7.
+7. Any authentication/size/order/file failure ends the receive operation and
+   removes its M4 context; no final success ACK is produced.
+
+The authenticator has no session registry and reads no sockets. M7 remains the
+single owner of the reader and lifecycle. A signed offer authenticates the sender;
+successful recipient key recovery and final ACK authenticate possession of the
+transfer key. It does **not** implement a general authenticated TCP channel.
+
+One shared `TransferReplayGuard` must cover all receiver connections. Its time
+window and cache capacity are application configuration, not hard-coded protocol
+defaults. Verification consumes an authenticated UUID before unwrap/context
+creation/user acceptance: retries after failure or rejection need a **new UUID
+and a new AES key**. Cache-full and clock rollback fail closed. The current cache
+is process-local; restart-safe replay policy is still unresolved.
+
+## 2. Proposed authenticated TRANSFER_ACK v1
+
+Send only after M7's publication method returns successfully. Do not send it
+from a generic `COMPLETED` listener: that callback can run before the publication
+method returns. An empty file follows the same rule.
+
+Payload, exactly **40 bytes**:
+
+```text
+transferId UUID16 | totalChunkCount int64 BE | AES-GCM tag16
+```
+
+GCM plaintext is empty. The tag authenticates the following:
+
+```text
+nonce = noncePrefix4 | 0x8000000000000000
+AAD = ASCII("ELAN-ACK") | 0x00 | cryptoVersion byte1
+      | transferId UUID16 | totalChunkCount int64 BE
+      | SHA-256(signed-offer signing bytes)32
+```
+
+AAD length is 66 bytes. The reserved counter is Java `Long.MIN_VALUE`, distinct
+from every nonnegative chunk index widened to long. No chunk may use this
+counter. The header digest binds this ACK to all offered metadata, including
+both identities and the wrapped key. A fresh AES key for every transfer is
+mandatory; a 4-byte random prefix alone is not a key-reuse policy.
+
+`FinalAckAuthenticator.forReceiver(header, key)` creates one per-transfer ACK
+object. M7 calls `createAfterPublication()` only after publication succeeds. That
+method cannot itself prove a file was published; the coordinator enforces the
+ordering. Keep the same object: retries return a defensive copy of the **cached
+payload**, without another encryption. Do not recreate the object for retries.
+
+The sender uses `FinalAckAuthenticator.forSender(sentHeader, key)` and
+`verify(payload)`. It returns true once, allowing M7 to transition the sender to
+COMPLETED. An identical authenticated duplicate returns false. Invalid or
+conflicting ACKs throw `CryptoException` without authorizing a transition.
+
+If an ACK is lost, retain the already published file and resend cached ACK bytes.
+A duplicated completion/ACK must not open or publish another file. M7 must bound
+the completed-transfer cache and its lifetime. **Numeric timeout/retry/retention
+values and retry triggers still require agreement.** At expiry release the ACK
+object and M4 context, but never delete a successfully published file just
+because its ACK was lost. Closing the ACK object releases its key reference;
+provider/JVM memory erasure is not guaranteed.
+
+### Independent ACK test vector
+
+Public synthetic fixture only: key = 32 zero bytes; UUID =
+`00112233-4455-6677-8899-aabbccddeeff`; filename `a`; size 10; chunk size 65536;
+timestamp 1 millisecond; sender fingerprint = 32 bytes `11`; recipient fingerprint
+= 32 bytes `22`; prefix `10203040`; wrapped-key field = 384 zero bytes.
+The wrapped field is only a codec fixture, not a valid RSA ciphertext.
+
+ACK nonce: `102030408000000000000000`.
+
+ACK payload:
+
+```text
+00112233445566778899aabbccddeeff0000000000000001a8807e8868ebbafa34d5831eac9e460b
+```
+
+The expected tag was computed independently using Python `cryptography` AESGCM
+and checked against the Java implementation in `FinalAckAuthenticatorTest`.
+
+## 3. Verification and remaining integration
+
+`TransferHeaderTest` checks canonical bytes, defensive copies, strict decoding,
+Unicode handling and field/range boundaries. `FinalAckAuthenticatorTest` checks
+the independent vector, altered bytes, wrong key/nonce/header, duplicate behavior,
+roles and cleanup. `SignedTransferIntegrationTest` sends real framed messages
+through M2's `MessageCodec` in memory, verifies signatures/trust/freshness/replay,
+unwraps the key, uses M4's shared chunk API, publishes with M7, and checks the ACK
+for empty, small and multi-chunk files. Damaged chunks never reach the writer.
+
+These tests do not implement or validate real socket orchestration, UI consent,
+reconnection, durable replay storage, certificate creation or production quotas.
+`TRANSFER_ACCEPT`, `TRANSFER_REJECT`, `TRANSFER_COMPLETE` and `TRANSFER_ERROR`
+still need agreed authentication/session rules; UUID-only control messages are
+not cryptographic proof and must not authorize sender success or file publication.
+
+| Team item | Next required action |
+| --- | --- |
+| #59 / #63 | M2/M4/M7 confirm or amend the proposed offer/ACK bytes and policies |
+| #39 / #47 | Keep one M4 facade; reviewed M3 primitives are already pushed in #39 |
+| #60 then #61 | M7 merges acceptance-race fix before local receive service |
+| #54 / #55 / #56 | M7 Unicode, receive-termination tests and lifecycle docs remain separate PRs |
+| #62 | Outgoing reader still needs real network/Crypto orchestration |
+| #63 M1/M2 | M2 owns partial-frame timeout fix; do not deploy while framing can desynchronize |
+| #57 / #58 | M7/M5/M6 finalize contact ID API and callback/thread ownership |
+| #48 / #49 | M5/M7 finalize history integration and M5 resolves README conflict |
+| #42 / #45 / #50 / #51 | Network settings and UI/history integration belong to their owners |
+
+Do not advertise the complete application as ready until these integration
+decisions and their runtime checks are complete. No automatic GitHub publication
+or protocol adoption is implied by this local proposal.
