@@ -21,7 +21,7 @@ public final class TransferHeaderAuthenticator {
             throw new CryptoException("Signed-offer sender does not match the local identity.");
         }
         return TransferHeaderCodec.encode(header,
-                SignatureUtil.sign(TransferHeaderCodec.signingBytes(header), sender.privateKey()));
+                SignatureUtil.sign(header.toSignedBytes(), sender.privateKey()));
     }
 
     /**
@@ -43,7 +43,7 @@ public final class TransferHeaderAuthenticator {
         TransferHeader header = decoded.header();
         if (!header.senderFingerprint().equals(Fingerprint.of(trustedSender))
                 || !header.recipientFingerprint().equals(localRecipient.fingerprint())
-                || !SignatureUtil.verify(TransferHeaderCodec.signingBytes(header),
+                || !SignatureUtil.verify(header.toSignedBytes(),
                         decoded.signature(), trustedSender)) {
             throw new CryptoException("Signed-offer authentication failed.");
         }

@@ -98,6 +98,15 @@ public final class TransferHeader {
     public byte[] noncePrefix() { return noncePrefix.clone(); }
     public byte[] wrappedKey() { return wrappedKey.clone(); }
 
+    /**
+     * Returns a fresh array of the canonical bytes to sign, including the offer
+     * domain prefix and excluding the signature. This is the proposed format,
+     * not evidence of peer authentication or approval of the network contract.
+     */
+    public byte[] toSignedBytes() {
+        return TransferHeaderCodec.signingBytes(this);
+    }
+
     @Override
     public String toString() {
         return "TransferHeader[version=" + VERSION + ", transferId=" + transferId + "]";

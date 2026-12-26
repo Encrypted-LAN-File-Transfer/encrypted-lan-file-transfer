@@ -53,7 +53,7 @@ public final class FinalAckAuthenticator implements AutoCloseable {
                 .putLong(header.chunkCount()).array();
         try {
             byte[] headerHash = MessageDigest.getInstance("SHA-256")
-                    .digest(TransferHeaderCodec.signingBytes(header));
+                    .digest(header.toSignedBytes());
             this.aad = ByteBuffer.allocate(ACK_DOMAIN.length + 1 + metadata.length + headerHash.length)
                     .put(ACK_DOMAIN).put((byte) TransferHeader.VERSION).put(metadata).put(headerHash).array();
         } catch (NoSuchAlgorithmException e) {

@@ -28,8 +28,12 @@ class TransferHeaderTest {
                 + "11".repeat(32) + "22".repeat(32)
                 + "000000000000000110203040" + "00".repeat(384);
         assertEquals(unsignedHex + "00".repeat(384), HexFormat.of().formatHex(payload));
+        byte[] signedBytes = header.toSignedBytes();
         assertEquals("454c414e2d4f4646455200" + unsignedHex,
-                HexFormat.of().formatHex(TransferHeaderCodec.signingBytes(header)));
+                HexFormat.of().formatHex(signedBytes));
+        signedBytes[0] ^= 1;
+        assertEquals("454c414e2d4f4646455200" + unsignedHex,
+                HexFormat.of().formatHex(header.toSignedBytes()));
         assertEquals(878, payload.length);
         prefix[0] = 0;
         wrappedKey[0] = 1;
