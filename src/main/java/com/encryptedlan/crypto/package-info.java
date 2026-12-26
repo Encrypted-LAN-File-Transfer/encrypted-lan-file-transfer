@@ -39,17 +39,36 @@
  * through verified contact fingerprints. The local storage certificate is not
  * automatically a trusted peer certificate.
  *
- * <h2>Receiving integration draft</h2>
- * {@link com.encryptedlan.crypto.IncomingChunkCrypto} is a local review proposal,
- * not the approved CryptoService. After an authenticated handshake and offer
- * replay checks, the application can register a transfer UUID, its fresh
- * AES-256 key, authenticated 4-byte nonce prefix, file size, and chunk size. It then calls
- * {@code decryptChunk(UUID, int, byte[])} and passes the returned plaintext to
- * M7 only if no exception is thrown. Bad chunks invalidate the session; the
- * caller closes/fails the file transfer and removes its crypto session.
+ * <h2>AES session-key protection</h2>
+ * {@link com.encryptedlan.crypto.RsaOaepKeyWrapper} wraps AES-256 keys for an
+ * RSA-3072 recipient using OAEP with SHA-256. Its constructor requires explicit
+ * OAEPParameterSpec settings, including the MGF1 digest and label, which must
+ * be agreed and pinned by the application. It never tries alternative profiles
+ * after a failure. Tests use MGF1-SHA256 and an empty label as an explicit test
+ * profile; that is not approval of a shared handshake format.
  *
- * <p>{@link com.encryptedlan.crypto.ChunkCryptoFormat} follows M4's issue #38
- * proposal: nonce = 4-byte random per-transfer prefix + 8-byte big-endian index;
+ * <p>Each call creates a new Cipher and uses the Java wrap/unwrap APIs. Invalid
+ * ciphertext, wrong recipients/profiles, or recovered keys that are not AES-256
+ * cause CryptoException. Invalid local key types/sizes are configuration errors
+ * reported as IllegalArgumentException. Wrapping protects the key for its
+ * recipient; it does not authenticate the sender. Signed-header verification
+ * and contact trust checks must be integrated separately.
+ *
+ * <h2>Shared chunk API and local integration</h2>
+ * M4's {@link com.encryptedlan.crypto.CryptoService} and
+ * {@link com.encryptedlan.crypto.CryptoServiceImpl} provide the common chunk API.
+ * After signature/recipient/trust/replay checks and unwrapping a fresh AES-256
+ * key, the coordinator calls {@code initContext(UUID, SecretKey, byte[], long, int)}
+ * with the same authenticated prefix and plaintext sizes at both peers. It calls
+ * {@code decryptChunk(UUID, int, byte[])} before passing plaintext to M7.
+ * Ciphertext includes the 16-byte GCM tag. M7 checks order, byte counts and file
+ * publication. A CryptoException must cause the coordinator to fail/close the
+ * M7 receive operation and call {@code removeContext(UUID)}; the cipher service
+ * does not perform the transfer's state transition or automatically remove a
+ * context after a bad chunk. The coordinator must also enforce resource quotas.
+ *
+ * <p>{@link com.encryptedlan.crypto.ChunkMetadata} uses the #38 layout:
+ * nonce = 4-byte random per-transfer prefix + 8-byte big-endian index;
  * AAD = UUID (two big-endian longs), index (big-endian long), last flag (one
  * byte, 0 or 1), totaling 25 bytes. FILE_CHUNK still uses a nonnegative int index;
  * it is widened to long for nonce/AAD encoding. The sender generates the prefix
@@ -58,12 +77,28 @@
  * The receiver must never generate a replacement or silently default to zero.
  * The last flag is derived from authenticated file/chunk sizes, so it needs no
  * extra FILE_CHUNK field.
- * This draft assumes fixed-size chunks except the last, sequential delivery,
- * no retries/resume, and a unique AES key per transfer. It does not authenticate
- * offers or ACKs, exchange keys, parse network frames, or wire the application.
- * Its nonce/AAD construction and API still require M2/M4/M7 agreement.
- * M4 plans ChunkMetadata/CryptoServiceImpl; these local draft classes are a
- * compatibility prototype, not a replacement for that shared integration work.
+ * A unique AES key is required for every transfer. The service rejects repeated
+ * encryption of an index within a context. Context removal permits no assumption
+ * that key bytes have been wiped from provider/JVM copies. Receiving contexts
+ * must not be released by a generic terminal-state listener before an
+ * authenticated final ACK is produced; retention/retransmission remains a joint
+ * protocol decision. {@link com.encryptedlan.crypto.StubCryptoService} is for
+ * tests only and provides no authentication or confidentiality.
+ *
+ * <p>The local integration tests exercise M3 RSA wrapping, M4 encryption and
+ * decryption, and M7 file publication/cleanup. They do not implement signed
+ * offers, authenticated peer/session binding, ACKs or the network adapter.
+ *
+ * <h2>Request timestamp and replay protection</h2>
+ * {@link com.encryptedlan.crypto.TransferReplayGuard} checks an already verified
+ * signed request's UUID and timestamp against an application-supplied time
+ * window and bounded cache. Keep one shared guard per receiver, call it after
+ * signature/recipient/trust checks and before accepting the request or creating
+ * its AES session. Live IDs are never evicted to admit new requests. Future-dated
+ * requests remain cached through timestamp + allowed skew; clock rollback fails
+ * closed until time catches up. The cache is in memory and does not survive an
+ * application restart. Policy values, restart behavior and actual header/service
+ * integration remain joint decisions with M7.
  *
  * <h2>Integration still requiring team agreement</h2>
  * Certificate creation and startup/UI integration need M5/M6 coordination.
