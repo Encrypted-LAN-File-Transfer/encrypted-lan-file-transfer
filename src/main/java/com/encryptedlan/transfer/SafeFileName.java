@@ -7,6 +7,8 @@ import java.nio.file.Path;
 import java.text.Normalizer;
 import java.util.Locale;
 import java.util.Set;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 /**
  * Validates file names received from a remote peer and turns them into
@@ -19,7 +21,7 @@ import java.util.Set;
  * <p>Unsafe remote names are rejected, not silently sanitized. When a safe
  * name is already taken, a numbered suffix is added and the stem may be
  * shortened to respect the byte limit. This class only selects a path;
- * the receiving code must prevent overwrites when creating the file.</p>
+ * the receiving code must prevent overwrites when publishing the file.</p>
  *
  * <p>Utility class: it has no state and cannot be instantiated.</p>
  */
@@ -107,10 +109,8 @@ public final class SafeFileName {
      * link. This method checks the lexical parent, not the real path.</p>
      *
      * <p>This method only <em>chooses</em> a path. Another process can create
-     * the file afterwards, so the caller must create the final file without
-     * overwriting: {@code Files.move(temp, target)} without
-     * {@code REPLACE_EXISTING}, or {@code CREATE_NEW}. This is
-     * what actually guarantees that nothing is overwritten.</p>
+     * the file afterwards, so the caller must use an operation that claims
+     * the final name without replacing an existing entry.</p>
      *
      * @param directory   the destination directory chosen by the user
      * @param remoteName  the name announced by the peer (validated here)
@@ -119,37 +119,29 @@ public final class SafeFileName {
      *                           leave the directory, or no free name was found
      */
     public static Path resolveInside(Path directory, String remoteName) {
+        return candidatesInside(directory, remoteName)
+                .filter(candidate -> !exists(candidate))
+                .findFirst()
+                .orElseThrow(() -> new TransferException("No free file name found for: " + remoteName));
+    }
 
+    /** Provides candidate paths in order without making any availability checks. */
+    static Stream<Path> candidatesInside(Path directory, String remoteName) {
         if (directory == null) {
             throw new TransferException("Destination directory is null");
         }
 
         String name = validate(remoteName);
         Path base = directory.toAbsolutePath().normalize();
-
-        Path candidate = place(base, name);
-        if (!exists(candidate)) {
-            return candidate;
-        }
-
         int dot = name.lastIndexOf('.');
         String stem = dot > 0 ? name.substring(0, dot) : name;
         String extension = dot > 0 ? name.substring(dot) : "";
 
-        for (int i = 1; i <= MAX_SUFFIX; i++) {
-            String numbered = numbered(stem, i, extension);
-            if (numbered == null) {
-                break;
-            }
-            // Collision-derived names must satisfy the same rules as remote names.
-            validate(numbered);
-            candidate = place(base, numbered);
-            if (!exists(candidate)) {
-                return candidate;
-            }
-        }
-
-        throw new TransferException("No free file name found for: " + name);
+        Stream<Path> alternatives = IntStream.rangeClosed(1, MAX_SUFFIX)
+                .mapToObj(index -> numbered(stem, index, extension))
+                .takeWhile(numbered -> numbered != null)
+                .map(numbered -> place(base, validate(numbered)));
+        return Stream.concat(Stream.of(place(base, name)), alternatives);
     }
 
     /** Builds a suffix while retaining complete Unicode code points only. */

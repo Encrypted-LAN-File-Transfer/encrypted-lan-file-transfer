@@ -133,14 +133,14 @@ Run `mvn clean verify` to check the persistence implementation and existing test
 
 ### Clear transfer history (M5-EX01)
 
-The JavaFX Transfer History screen loads persisted records through `TransferRecordRepository.findAll()` at startup and when the history screen is opened. The four startup demonstration records have been removed. Session-only simulated events remain visible until cleared or the application is restarted; they are not written to SQLite.
+The JavaFX Transfer History screen loads persisted records through `TransferRecordRepository.findAll()` at startup and when the history screen is opened. The four startup demonstration records have been removed. The persisted history is loaded from SQLite.
 
 To clear the history:
 
 1. Open **Transfer History** and click **Clear History**.
 2. Confirm the destructive action or select **Cancel** to keep the history. Closing the dialog also cancels the action.
 3. On confirmation, `TransferRecordRepository.deleteAll()` executes `DELETE FROM transfer_records` and returns the number of deleted rows.
-4. Only after successful deletion does the application clear the displayed history and session-only simulated events. SQL errors are logged and displayed to the user without clearing the displayed list.
+4. Only after successful deletion does the application clear the displayed history. SQL errors are logged and displayed to the user without clearing the displayed list.
 5. The button is disabled when the displayed history is empty.
 
 This operation targets only transfer history records. It does not delete contacts or physical files, nor does it cancel active transfers. New terminal transfer records may appear after a clear operation once real transfer service integration is available. No database schema change is required. Database operations in this implementation are synchronous on the JavaFX application thread.
@@ -169,7 +169,7 @@ Use an isolated database, not the application's normal database:
 
 Development validation reported: all 13 manual checks passed, the SQLite count changed from 3 to 0, and the final Maven build succeeded. This validates the UI-to-database deletion path with seeded records, not the real LAN transfer pipeline. Live transfer behavior and end-to-end file preservation still require integration testing with M7.
 
-Removal of remaining simulation features and replacement of static indicators are planned separately under M5-EX02.
+M5-EX02 addresses removal of simulation features and misleading indicators. Remaining UI work should be checked against the current implementation.
 
 ## Application configuration
 
@@ -227,15 +227,18 @@ The [GitHub Actions workflow](.github/workflows/ci.yml) uses Temurin JDK 21 on U
 - [Network protocol](docs/protocol.md)
 - [Architecture decisions](docs/decisions.md) — draft for team review; distinguish implemented behavior from proposals.
 
+- [M5/M7 Integration Contract](docs/integration/m5-m7-contract.md)
+- [M5 Validation Report](docs/testing/m5-validation-report.md)
+
 ## Current implementation status
 
 - **Contacts and persistence:** SQLite-backed contact management is wired into the JavaFX interface.
 - **Configuration and logging:** centralized configuration, database path and console logging are integrated.
 - **Network and cryptography:** TCP connections, message framing and cryptographic primitives exist as separate components.
 - **Transfers:** transfer models, filename validation, incoming transfer and file writer classes exist; the full encrypted transfer pipeline is not yet integrated into the UI.
-- **History:** the SQL table, transfer record model and repository are available. The M5-18 listener implementation and unit tests are reported complete on the M5 feature branch. M5-EX01 adds persistent JavaFX history display, confirmation and complete history deletion, with manual SQLite validation reported successful. Registration with the concrete M7 service and end-to-end validation remain pending. Session-only simulation features remain until M5-EX02.
+- **History:** the SQL table, transfer record model and repository are available. The M5-18 listener implementation and unit tests are reported complete on the M5 feature branch. M5-EX01 adds persistent JavaFX history display, confirmation and complete history deletion, with manual SQLite validation reported successful. Registration with the concrete M7 service and end-to-end validation remain pending. M5-EX02 addresses removal of simulation features and misleading indicators.
 - **Integration:** the configured listening port is not yet connected to a running listener in `MainApp`. Cross-module contracts and end-to-end security must be validated before claiming a complete encrypted file transfer application.
 
 ## Development workflow
 
-Create a dedicated branch from `develop`, keep changes scoped to the relevant task, run the Maven verification suite and submit a pull request targeting `develop`. For dependent work, M5-EX01 is based on `feature/M5-18-transfer-history`; its initial pull request targets that branch and must be reviewed and retargeted to `develop` after M5-18 is integrated, with the diff checked again. M5-18 remains a draft pending M7 integration. Do not commit local databases, private keys or other secrets.
+Create a dedicated branch from `develop`, keep changes scoped to the relevant task, run the Maven verification suite and submit a pull request targeting `develop`. For dependent work, M5-EX01 is based on `feature/M5-18-transfer-history`; its initial pull request targets that branch and must be reviewed and retargeted to `develop` after M5-18 is integrated, with the diff checked again. Runtime integration and end-to-end validation remain pending. Do not commit local databases, private keys or other secrets.
