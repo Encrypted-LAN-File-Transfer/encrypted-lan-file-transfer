@@ -4,12 +4,12 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Queue;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -18,12 +18,16 @@ import java.util.logging.Logger;
  * Coordinates local incoming transfers and notifies listeners.
  *
  * <p>Once an offer is registered, this service owns its state changes. Listeners receive
- * frozen copies, in order and outside the transfer locks. They run on a calling thread,
- * so they should return quickly.</p>
+ * frozen copies, in order, on one thread owned by this service. A slow listener therefore
+ * delays later events but never blocks the thread that receives the file.</p>
+ *
+ * <p>The application must call {@link #close()} when it stops, before it closes the
+ * resources used by the listeners.</p>
  */
-public final class TransferServiceImpl implements TransferService {
+public final class TransferServiceImpl implements TransferService, AutoCloseable {
 
     private static final Logger LOGGER = Logger.getLogger(TransferServiceImpl.class.getName());
+    private static final long CLOSE_TIMEOUT_SECONDS = 5;
 
     /** A registered transfer. Its monitor protects every state change. */
     private static final class Entry {
@@ -37,8 +41,21 @@ public final class TransferServiceImpl implements TransferService {
 
     private final Map<UUID, Entry> transfers = new ConcurrentHashMap<>();
     private final CopyOnWriteArrayList<TransferListener> listeners = new CopyOnWriteArrayList<>();
-    private final Queue<Consumer<TransferListener>> events = new ConcurrentLinkedQueue<>();
-    private final AtomicInteger pendingEvents = new AtomicInteger();
+    private final ExecutorService eventExecutor;
+    private volatile boolean closed;
+
+    public TransferServiceImpl() {
+        this(Executors.newSingleThreadExecutor(task -> {
+            Thread thread = new Thread(task, "transfer-events");
+            thread.setDaemon(true);
+            return thread;
+        }));
+    }
+
+    /** The executor must run tasks one at a time, in order. This service shuts it down. */
+    TransferServiceImpl(ExecutorService eventExecutor) {
+        this.eventExecutor = Objects.requireNonNull(eventExecutor, "eventExecutor");
+    }
 
     @Override
     public void addListener(TransferListener listener) {
@@ -69,9 +86,13 @@ public final class TransferServiceImpl implements TransferService {
             if (transfers.putIfAbsent(transfer.getId(), entry) != null) {
                 throw new TransferException("Transfer already registered: " + transfer.getId());
             }
+            // Checked after the insertion, so close() either sees this entry or is seen here.
+            if (closed) {
+                transfers.remove(transfer.getId(), entry);
+                throw new TransferException("Transfer service is closed");
+            }
             queueStatus(transfer);
         }
-        deliverEvents();
     }
 
     @Override
@@ -161,20 +182,41 @@ public final class TransferServiceImpl implements TransferService {
         });
     }
 
+    /**
+     * Fails every unfinished transfer, removes its temporary file, and waits a few seconds
+     * for listeners to receive the last events. Do not call it from a listener.
+     */
+    @Override
+    public void close() {
+        closed = true;
+        for (UUID transferId : transfers.keySet()) {
+            try {
+                failTransfer(transferId, "The application was closed");
+            } catch (TransferException alreadyFinished) {
+                // Another call finished this transfer first.
+            }
+        }
+
+        eventExecutor.shutdown();
+        try {
+            if (!eventExecutor.awaitTermination(CLOSE_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                LOGGER.warning("Some transfer events were not delivered before closing");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
     private void update(UUID transferId, Consumer<Entry> change) {
         Entry entry = transfers.get(Objects.requireNonNull(transferId, "transferId"));
         if (entry == null) {
             throw new TransferException("Unknown transfer: " + transferId);
         }
-        try {
-            synchronized (entry) {
-                if (transfers.get(transferId) != entry) {
-                    throw new TransferException("Transfer is already finished: " + transferId);
-                }
-                change.accept(entry);
+        synchronized (entry) {
+            if (transfers.get(transferId) != entry) {
+                throw new TransferException("Transfer is already finished: " + transferId);
             }
-        } finally {
-            deliverEvents();
+            change.accept(entry);
         }
     }
 
@@ -202,28 +244,16 @@ public final class TransferServiceImpl implements TransferService {
         queue(listener -> listener.onStatusChanged(copy));
     }
 
+    // Called while holding the entry's monitor, so events keep the order of the changes.
     private void queue(Consumer<TransferListener> event) {
-        events.add(event);
-    }
-
-    // One thread delivers at a time, which keeps events in order. A thread that finds
-    // another one delivering leaves its events to that thread.
-    private void deliverEvents() {
-        if (pendingEvents.getAndIncrement() != 0) {
-            return;
-        }
-        int handled = 1;
-        do {
-            for (var event = events.poll(); event != null; event = events.poll()) {
-                for (TransferListener listener : listeners) {
-                    try {
-                        event.accept(listener);
-                    } catch (RuntimeException | Error e) {
-                        LOGGER.log(Level.WARNING, "Transfer listener failed", e);
-                    }
+        eventExecutor.execute(() -> {
+            for (TransferListener listener : listeners) {
+                try {
+                    event.accept(listener);
+                } catch (RuntimeException | Error e) {
+                    LOGGER.log(Level.WARNING, "Transfer listener failed", e);
                 }
             }
-            handled = pendingEvents.addAndGet(-handled);
-        } while (handled != 0);
+        });
     }
 }
