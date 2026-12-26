@@ -1,5 +1,7 @@
 package com.encryptedlan.ui;
 
+import com.encryptedlan.config.AppConfig;
+import com.encryptedlan.config.LoggingConfig;
 import com.encryptedlan.contact.Contact;
 import com.encryptedlan.contact.ContactService;
 import com.encryptedlan.contact.ContactServiceImpl;
@@ -7,12 +9,13 @@ import com.encryptedlan.persistence.ContactRepository;
 import com.encryptedlan.persistence.Database;
 import java.nio.file.Path;
 import java.sql.SQLException;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 import javafx.stage.FileChooser;
 import javafx.scene.control.ListCell;
 import javafx.util.StringConverter;
 // -------
 import javafx.animation.Animation;
-import javafx.animation.FadeTransition;
 import javafx.animation.KeyFrame;
 import javafx.animation.Timeline;
 import javafx.application.Application;
@@ -87,6 +90,9 @@ import java.util.function.Supplier;
  * with proportional column widths.
  */
 public class MainApp extends Application {
+
+    private static final Logger LOGGER = Logger.getLogger(MainApp.class.getName());
+    private AppConfig config;
 
     // ------------------------------------------------------------------ model
     enum Direction {
@@ -203,10 +209,14 @@ public class MainApp extends Application {
     public void start(Stage primaryStage) {
         this.stage = primaryStage;
 
+        config = AppConfig.load();
+        LoggingConfig.configure(config);
+        LOGGER.info("Application starting.");
+
         // 1. Initialiser la base de données SQLite
         try {
             Database database = new Database(
-                    Path.of("data", "encrypted-lan.db"));
+                    config.getDatabasePath());
 
             database.initialize();
 
@@ -218,8 +228,10 @@ public class MainApp extends Application {
 
             // 4. Charger les contacts depuis SQLite
             contacts.setAll(contactService.list());
+            LOGGER.info("Database initialized successfully.");
 
         } catch (SQLException e) {
+            LOGGER.log(Level.SEVERE, "Unable to initialize the database.", e);
             throw new IllegalStateException(
                     "Impossible d'initialiser la base de données", e);
         }
@@ -241,6 +253,7 @@ public class MainApp extends Application {
         stage.show();
 
         navButtons.get("send").setSelected(true);
+        LOGGER.info("Application started successfully.");
     }
 
     private void addCss(Scene scene) {
@@ -269,14 +282,9 @@ public class MainApp extends Application {
         Region spacer = new Region();
         HBox.setHgrow(spacer, Priority.ALWAYS);
 
-        Circle dot = new Circle(4, Color.web("#34d399"));
-        FadeTransition pulse = new FadeTransition(Duration.seconds(1), dot);
-        pulse.setFromValue(1.0);
-        pulse.setToValue(0.35);
-        pulse.setCycleCount(Animation.INDEFINITE);
-        pulse.setAutoReverse(true);
-        pulse.play();
-        HBox socket = pill(dot, lbl("Socket:", "muted", "small"), lbl("0.0.0.0:8080", "mono", "text-slate", "small"));
+        Circle dot = new Circle(4, Color.web("#94a3b8"));
+        HBox socket = pill(dot, lbl("Configured port:", "muted", "small"),
+                lbl(String.valueOf(config.getNetworkPort()), "mono", "text-slate", "small"));
 
         Label fpValue = lbl("SHA256:7f4a...9b12", "mono", "text-indigo", "small");
         fpValue.setStyle("-fx-font-weight: bold;");
@@ -339,8 +347,8 @@ public class MainApp extends Application {
                 kvRow("Cipher Suite:", "AES-256-GCM", "text-emerald"),
                 kvRow("Key Wrapping:", "RSA-OAEP 3072", "text-indigo"),
                 kvRow("Auth Signature:", "SHA256withRSA", "text-cyan"));
-        Circle ok = new Circle(3, Color.web("#10b981"));
-        HBox listener = new HBox(6, ok, lbl("Peer listener operational", "text-soft", "tiny"));
+        Circle ok = new Circle(3, Color.web("#94a3b8"));
+        HBox listener = new HBox(6, ok, lbl("Peer listener not started", "text-soft", "tiny"));
         listener.setAlignment(Pos.CENTER_LEFT);
         listener.getStyleClass().add("divider");
         security.getChildren().add(listener);
@@ -486,32 +494,32 @@ public class MainApp extends Application {
         // Contact selector card
         contactCombo = new ComboBox<>(contacts);
         contactCombo.setConverter(new StringConverter<>() {
-        @Override
-        public String toString(Contact c) {
-        return c == null ? "" : c.alias();
-    }
+            @Override
+            public String toString(Contact c) {
+                return c == null ? "" : c.alias();
+            }
 
-        @Override
-        public Contact fromString(String string) {
-        return null;
-    }
-});
+            @Override
+            public Contact fromString(String string) {
+                return null;
+            }
+        });
 
         contactCombo.setCellFactory(list -> new ListCell<>() {
-    @Override
-    protected void updateItem(Contact c, boolean empty) {
-        super.updateItem(c, empty);
-        setText(empty || c == null ? null : c.alias());
-    }
-});
+            @Override
+            protected void updateItem(Contact c, boolean empty) {
+                super.updateItem(c, empty);
+                setText(empty || c == null ? null : c.alias());
+            }
+        });
 
         contactCombo.setButtonCell(new ListCell<>() {
-    @Override
-    protected void updateItem(Contact c, boolean empty) {
-        super.updateItem(c, empty);
-        setText(empty || c == null ? null : c.alias());
-    }
-});
+            @Override
+            protected void updateItem(Contact c, boolean empty) {
+                super.updateItem(c, empty);
+                setText(empty || c == null ? null : c.alias());
+            }
+        });
         contactCombo.setMaxWidth(Double.MAX_VALUE);
         recipientFp = lbl("Fingerprint: Select contact...", "mono", "fp-box", "fp-box-soft");
         recipientFp.setMaxWidth(Double.MAX_VALUE);
@@ -585,30 +593,29 @@ public class MainApp extends Application {
     }
 
     private void startTransfer() {
-    Contact c = contactCombo.getValue();
+        Contact c = contactCombo.getValue();
 
-    if (c == null) {
-        Alert alert = new Alert(Alert.AlertType.WARNING);
-        alert.setTitle("No Contact Selected");
-        alert.setHeaderText("No destination contact");
-        alert.setContentText("Please add a contact before starting a transfer.");
-        alert.showAndWait();
-        return;
+        if (c == null) {
+            Alert alert = new Alert(Alert.AlertType.WARNING);
+            alert.setTitle("No Contact Selected");
+            alert.setHeaderText("No destination contact");
+            alert.setContentText("Please add a contact before starting a transfer.");
+            alert.showAndWait();
+            return;
+        }
+
+        transfers.add(0, new TransferItem(
+                "trn-" + (int) (Math.random() * 9000 + 1000),
+                Direction.SEND,
+                c.alias(),
+                c.fingerprint(),
+                selectedFileName,
+                selectedFileSize,
+                0,
+                12 + Math.random() * 6));
+
+        selectScreen("transfers");
     }
-
-    transfers.add(0, new TransferItem(
-            "trn-" + (int) (Math.random() * 9000 + 1000),
-            Direction.SEND,
-            c.alias(),
-            c.fingerprint(),
-            selectedFileName,
-            selectedFileSize,
-            0,
-            12 + Math.random() * 6
-    ));
-
-    selectScreen("transfers");
-}
 
     // ======================================================= SCREEN: TRANSFERS
     private Node buildTransfersScreen() {
@@ -639,36 +646,35 @@ public class MainApp extends Application {
 
     private void spawnTestTransfer() {
 
-    // Vérifier qu'il existe au moins un contact
-    if (contacts.isEmpty()) {
-        Alert alert = new Alert(Alert.AlertType.WARNING);
-        alert.setTitle("No Contacts");
-        alert.setHeaderText("No contact available");
-        alert.setContentText("Please add a contact before simulating a transfer.");
-        alert.showAndWait();
-        return;
+        // Vérifier qu'il existe au moins un contact
+        if (contacts.isEmpty()) {
+            Alert alert = new Alert(Alert.AlertType.WARNING);
+            alert.setTitle("No Contacts");
+            alert.setHeaderText("No contact available");
+            alert.setContentText("Please add a contact before simulating a transfer.");
+            alert.showAndWait();
+            return;
+        }
+
+        Contact c = contacts.get((int) (Math.random() * contacts.size()));
+
+        String[] names = {
+                "dataset_eval.bin",
+                "video_demo_1080p.mkv",
+                "disk_clone.img",
+                "weights.pt"
+        };
+
+        transfers.add(0, new TransferItem(
+                "trn-" + (int) (Math.random() * 9000 + 1000),
+                Math.random() > 0.5 ? Direction.SEND : Direction.RECEIVE,
+                c.alias(),
+                c.fingerprint(),
+                names[(int) (Math.random() * names.length)],
+                (long) ((80 + Math.random() * 300) * 1048576),
+                0,
+                9 + Math.random() * 8));
     }
-
-    Contact c = contacts.get((int) (Math.random() * contacts.size()));
-
-    String[] names = {
-        "dataset_eval.bin",
-        "video_demo_1080p.mkv",
-        "disk_clone.img",
-        "weights.pt"
-    };
-
-    transfers.add(0, new TransferItem(
-            "trn-" + (int) (Math.random() * 9000 + 1000),
-            Math.random() > 0.5 ? Direction.SEND : Direction.RECEIVE,
-            c.alias(),
-            c.fingerprint(),
-            names[(int) (Math.random() * names.length)],
-            (long) ((80 + Math.random() * 300) * 1048576),
-            0,
-            9 + Math.random() * 8
-    ));
-}
 
     private void cancelTransfer(TransferItem t) {
         if (t.getStatus() != TransferStatus.IN_PROGRESS)
@@ -1258,7 +1264,7 @@ public class MainApp extends Application {
         HBox.setHgrow(sp, Priority.ALWAYS);
         bar.getChildren().addAll(pool,
                 lbl("|", "muted", "small"),
-                lbl("DB: SQLite transfer_app.db", "text-soft", "small"),
+                lbl("DB: SQLite " + config.getDatabasePath().getFileName(), "text-soft", "small"),
                 sp,
                 lbl("UI Thread:", "text-soft", "small"),
                 lbl("Platform.runLater() OK", "mono", "text-emerald", "small"));

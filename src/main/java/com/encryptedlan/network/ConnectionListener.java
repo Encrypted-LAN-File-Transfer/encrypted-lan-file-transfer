@@ -11,6 +11,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 /**
  * Accepts incoming TCP connections and dispatches initialized peers
@@ -18,6 +20,8 @@ import java.util.function.Consumer;
  * blocking accept thread.
  */
 public class ConnectionListener {
+
+    private static final Logger LOGGER = Logger.getLogger(ConnectionListener.class.getName());
 
     private static final int SOCKET_READ_TIMEOUT_MS = 30_000;
     private static final int CALLBACK_SHUTDOWN_WAIT_MS = 1_000;
@@ -44,8 +48,7 @@ public class ConnectionListener {
     public ConnectionListener(
             int port,
             Consumer<PeerConnection> onIncoming,
-            ConnectionLimiter connectionLimiter
-    ) {
+            ConnectionLimiter connectionLimiter) {
         if (port < 0 || port > 65535) {
             throw new IllegalArgumentException("Port must be between 0 and 65535");
         }
@@ -77,8 +80,7 @@ public class ConnectionListener {
 
         callbackExecutor = Executors.newFixedThreadPool(
                 connectionLimiter.getMaxConnections(),
-                new DaemonThreadFactory("IncomingPeerHandler")
-        );
+                new DaemonThreadFactory("IncomingPeerHandler"));
 
         running = true;
         acceptThread = new Thread(this::acceptLoop, "ConnectionListener");
@@ -94,7 +96,7 @@ public class ConnectionListener {
                     prepareIncomingSocket(socket);
                 } catch (IOException e) {
                     if (running) {
-                        System.err.println("Unexpected error while accepting connections: " + e.getMessage());
+                        LOGGER.log(Level.SEVERE, "Unexpected error while accepting connections", e);
                     }
                     break;
                 }
@@ -131,7 +133,7 @@ public class ConnectionListener {
         } catch (IOException | NetworkException e) {
             reservation.release();
             closeSocket(socket);
-            System.err.println("Could not initialize incoming peer connection: " + e.getMessage());
+            LOGGER.log(Level.WARNING, "Could not initialize incoming peer connection", e);
 
         } catch (RejectedExecutionException e) {
             // The executor is shutting down. The peer was not handed to the callback.
@@ -146,7 +148,8 @@ public class ConnectionListener {
 
     /**
      * Stops accepting new peers. It deliberately does not close established peers.
-     * Callback shutdown is bounded so a slow application callback cannot hang stop().
+     * Callback shutdown is bounded so a slow application callback cannot hang
+     * stop().
      */
     public void stop() {
         running = false;
@@ -191,7 +194,7 @@ public class ConnectionListener {
             try {
                 current.close();
             } catch (IOException e) {
-                System.err.println("Error while closing server socket: " + e.getMessage());
+                LOGGER.log(Level.WARNING, "Error while closing server socket", e);
             }
         }
     }
@@ -200,7 +203,7 @@ public class ConnectionListener {
         try {
             socket.close();
         } catch (IOException e) {
-            System.err.println("Error while closing rejected socket: " + e.getMessage());
+            LOGGER.log(Level.WARNING, "Error while closing rejected socket", e);
         }
     }
 
@@ -208,7 +211,7 @@ public class ConnectionListener {
         try {
             peer.close();
         } catch (NetworkException e) {
-            System.err.println("Error while closing peer connection: " + e.getMessage());
+            LOGGER.log(Level.WARNING, "Error while closing peer connection", e);
         }
     }
 
@@ -248,7 +251,7 @@ public class ConnectionListener {
             } catch (RuntimeException e) {
                 // A callback that fails has not successfully taken ownership.
                 closePeer(peer);
-                System.err.println("Incoming connection callback failed: " + e.getMessage());
+                LOGGER.log(Level.WARNING, "Incoming connection callback failed", e);
             }
         }
 
