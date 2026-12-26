@@ -73,7 +73,8 @@
  * byte, 0 or 1), totaling 25 bytes. FILE_CHUNK still uses a nonnegative int index;
  * it is widened to long for nonce/AAD encoding. The sender generates the prefix
  * once with SecureRandom; both peers must receive the same authenticated value.
- * Its location in session establishment/signed metadata is still unresolved.
+ * A local signed-offer proposal carries it in authenticated metadata; that wire
+ * format is not yet jointly approved (see docs/integration/m3-crypto-contract-proposal.md).
  * The receiver must never generate a replacement or silently default to zero.
  * The last flag is derived from authenticated file/chunk sizes, so it needs no
  * extra FILE_CHUNK field.
@@ -86,8 +87,12 @@
  * tests only and provides no authentication or confidentiality.
  *
  * <p>The local integration tests exercise M3 RSA wrapping, M4 encryption and
- * decryption, and M7 file publication/cleanup. They do not implement signed
- * offers, authenticated peer/session binding, ACKs or the network adapter.
+ * decryption, and M7 file publication/cleanup. Additional reference classes in
+ * {@code com.encryptedlan.transfer.protocol} implement a PROPOSED signed-header
+ * codec/authenticator and final ACK authenticator. Their tests use framed
+ * in-memory messages, pinned peer keys, replay checks, the shared M4 facade and
+ * M7 publication. They do not implement the real network/session coordinator or
+ * establish approval of the proposed wire format.
  *
  * <h2>Request timestamp and replay protection</h2>
  * {@link com.encryptedlan.crypto.TransferReplayGuard} checks an already verified
