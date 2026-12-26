@@ -22,6 +22,7 @@ import com.encryptedlan.network.framing.Message;
 import com.encryptedlan.network.framing.MessageType;
 import com.encryptedlan.transfer.IncomingOfferVerifier.VerifiedOffer;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.lang.reflect.Proxy;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -315,6 +316,46 @@ class OutgoingFileSenderTest {
             // Nothing is read from here on, so the socket buffers fill up.
             aliceEvents.await(TransferStatus.FAILED);
             waitUntil(() -> sender.openConnections() == 0);
+        }
+    }
+
+    @Test
+    void failsWhenTheAckArrivesTooSlowly() throws Exception {
+        try (ServerSocket server = new ServerSocket(0)) {
+            sender = newSender(shortReads(), alice, server.getLocalPort(),
+                    Duration.ofSeconds(20), Duration.ofMillis(400));
+            UUID id = aliceService.sendFile(newFile(10), BOB).getId();
+            try (Socket socket = server.accept()) {
+                PeerConnection receiver = new PeerConnection(socket);
+                receiver.receive();
+                receiver.send(new Message(MessageType.TRANSFER_ACCEPT, idBytes(id)));
+                assertEquals(MessageType.FILE_CHUNK, receiver.receive().getType());
+                assertEquals(MessageType.TRANSFER_COMPLETE, receiver.receive().getType());
+
+                // One byte before each read timeout, so no read ever times out.
+                Thread slowAck = new Thread(() -> sendSlowly(socket));
+                slowAck.start();
+                aliceEvents.await(TransferStatus.FAILED);
+                assertTrue(slowAck.isAlive(), "The transfer only ended with the slow message");
+                slowAck.join();
+            }
+        }
+    }
+
+    /** Sends the start of a long ACK frame, one byte at a time, for at most five seconds. */
+    private static void sendSlowly(Socket socket) {
+        try {
+            OutputStream output = socket.getOutputStream();
+            output.write(MessageType.TRANSFER_ACK.getCode());
+            output.write(new byte[] {0, 0, 4, 0});
+            for (int i = 0; i < 500; i++) {
+                output.write(0);
+                Thread.sleep(10);
+            }
+        } catch (IOException closed) {
+            // Expected: the sender closed the connection.
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 

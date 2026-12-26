@@ -174,6 +174,7 @@ public final class OutgoingFileSender {
                 peer.send(new Message(MessageType.TRANSFER_OFFER, offer.payload()));
                 service.offerSent(transferId);
                 markProgress();
+                endIfStalled();
                 readAnswers(peer, offer);
             } catch (NetworkException e) {
                 LOGGER.log(Level.FINE, "Connection lost while sending a file", e);
@@ -236,20 +237,37 @@ public final class OutgoingFileSender {
             }
         }
 
-        /** Reads the next message. A socket timeout only matters when nothing moves anymore. */
+        /** Reads the next message. A socket timeout is normal here: endIfStalled() sets the limit. */
         private Message nextMessage(PeerConnection peer) throws NetworkException {
             while (true) {
                 try {
                     return peer.receive();
                 } catch (NetworkException e) {
-                    Duration limit = accepted ? stallTimeout : answerTimeout;
                     boolean timedOut = e.getCause() instanceof SocketTimeoutException;
-                    if (!timedOut || isEnding()
-                            || System.nanoTime() - lastProgress > limit.toNanos()) {
+                    if (!timedOut || isEnding()) {
                         throw e;
                     }
                 }
             }
+        }
+
+        /**
+         * Fails the transfer when it made no progress for too long, then closes the connection.
+         * It does not depend on the reader, which a message that arrives very slowly can block.
+         */
+        private void endIfStalled() {
+            if (isEnding()) {
+                return;
+            }
+            Duration limit = accepted ? stallTimeout : answerTimeout;
+            long left = limit.toNanos() - (System.nanoTime() - lastProgress);
+            if (left <= 0) {
+                fail("The receiver stopped answering");
+                return;
+            }
+            // The limit gets shorter once the offer is accepted, so never sleep longer than that.
+            CompletableFuture.delayedExecutor(Math.min(left, stallTimeout.toNanos()),
+                    TimeUnit.NANOSECONDS).execute(this::endIfStalled);
         }
 
         private void markProgress() {
