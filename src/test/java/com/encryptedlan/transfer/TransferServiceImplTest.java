@@ -1,88 +1,300 @@
 package com.encryptedlan.transfer;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
-import java.util.ArrayList;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 class TransferServiceImplTest {
 
+    @TempDir
+    Path directory;
+
     private final TransferServiceImpl service = new TransferServiceImpl();
-    private final List<TransferStatus> received = new ArrayList<>();
+    private final Recorder recorder = new Recorder();
 
-    @Test
-    void rejectNotifiesListenerOnce() {
-        Transfer offer = registeredOffer();
-        TransferListener listener = listener(() -> { });
-        service.addListener(listener);
-        service.addListener(listener);
-
-        service.rejectTransfer(offer.getId());
-
-        assertEquals(List.of(TransferStatus.REJECTED), received);
-        assertNotNull(offer.getCompletedAt());
-        assertThrows(TransferException.class, () -> service.rejectTransfer(offer.getId()));
-        assertEquals(1, received.size());
+    @BeforeEach
+    void listen() {
+        service.addListener(recorder);
     }
 
     @Test
-    void brokenListenerDoesNotBlockTheOthers() {
-        Transfer offer = registeredOffer();
-        service.addListener(listener(() -> { throw new IllegalStateException("broken"); }));
-        service.addListener(listener(() -> { }));
+    void receivesAFileAndReportsEveryStep() throws IOException {
+        UUID id = offer(3);
 
-        service.rejectTransfer(offer.getId());
+        service.acceptTransfer(id, directory);
+        service.receiveChunk(id, 0, new byte[] {1, 2});
+        service.receiveChunk(id, 1, new byte[] {3});
+        Path file = service.completeReceive(id);
 
-        assertEquals(2, received.size());
+        assertArrayEquals(new byte[] {1, 2, 3}, Files.readAllBytes(file));
+        assertEquals(List.of("AWAITING_ACCEPT 0", "IN_PROGRESS 0", "progress 2", "progress 3",
+                "COMPLETED 3"), recorder.events);
+        assertEquals(1, fileCount());
+        assertThrows(TransferException.class, () -> service.cancelTransfer(id));
     }
 
     @Test
-    void removedListenerReceivesNothing() {
-        Transfer offer = registeredOffer();
-        TransferListener listener = listener(() -> { });
-        service.addListener(listener);
-        service.removeListener(listener);
+    void receivesAnEmptyFile() throws IOException {
+        UUID id = offer(0);
+        service.acceptTransfer(id, directory);
 
-        service.rejectTransfer(offer.getId());
-
-        assertEquals(TransferStatus.REJECTED, offer.getStatus());
-        assertEquals(List.of(), received);
+        assertEquals(0, Files.size(service.completeReceive(id)));
+        assertEquals("COMPLETED 0", recorder.last());
     }
 
     @Test
-    void refusesUnknownAndInvalidOffers() {
-        Transfer offer = registeredOffer();
+    void rejectsAnOfferOnlyOnce() {
+        UUID id = offer(1);
+        service.rejectTransfer(id);
+
+        assertThrows(TransferException.class, () -> service.rejectTransfer(id));
+        assertEquals(List.of("AWAITING_ACCEPT 0", "REJECTED 0"), recorder.events);
+    }
+
+    @Test
+    void cancelsBeforeAndDuringReception() throws IOException {
+        UUID waiting = offer(2);
+        service.cancelTransfer(waiting);
+        assertEquals("CANCELLED 0", recorder.last());
+
+        UUID receiving = offer(2);
+        service.acceptTransfer(receiving, directory);
+        service.receiveChunk(receiving, 0, new byte[] {1});
+        service.cancelTransfer(receiving);
+
+        assertEquals("CANCELLED 1", recorder.last());
+        assertEquals(0, fileCount());
+        assertThrows(TransferException.class,
+                () -> service.receiveChunk(receiving, 1, new byte[] {2}));
+    }
+
+    @Test
+    void failsOnceWhenTheFolderIsMissing() {
+        UUID id = offer(1);
+
+        assertThrows(TransferException.class,
+                () -> service.acceptTransfer(id, directory.resolve("missing")));
+
+        assertEquals(List.of("AWAITING_ACCEPT 0", "FAILED 0", "error FAILED"), recorder.events);
+    }
+
+    @Test
+    void failsAndCleansUpAfterAWrongChunkOrAnEarlyEnd() throws IOException {
+        UUID wrongChunk = offer(2);
+        service.acceptTransfer(wrongChunk, directory);
+        assertThrows(TransferException.class,
+                () -> service.receiveChunk(wrongChunk, 1, new byte[] {1}));
+        assertEquals("error FAILED", recorder.last());
+
+        UUID earlyEnd = offer(2);
+        service.acceptTransfer(earlyEnd, directory);
+        assertThrows(TransferException.class, () -> service.completeReceive(earlyEnd));
+        assertEquals("error FAILED", recorder.last());
+        assertEquals(0, fileCount());
+    }
+
+    @Test
+    void failsAndCleansUpAfterALostConnection() throws IOException {
+        UUID waiting = offer(2);
+        service.failTransfer(waiting, "Connection lost");
+        assertEquals("error FAILED", recorder.last());
+
+        UUID receiving = offer(2);
+        service.acceptTransfer(receiving, directory);
+        service.failTransfer(receiving, "Connection lost");
+        assertEquals("error FAILED", recorder.last());
+        assertEquals(0, fileCount());
+    }
+
+    @Test
+    void refusesInvalidRequests() {
+        UUID id = offer(1);
+        Transfer sameId = Transfer.incoming(id, "b.txt", 1);
+        sameId.moveTo(TransferStatus.AWAITING_ACCEPT);
         Transfer pending = Transfer.incoming(UUID.randomUUID(), "b.txt", 1);
 
-        assertThrows(TransferException.class, () -> service.rejectTransfer(UUID.randomUUID()));
-        assertThrows(TransferException.class, () -> service.registerOffer(offer));
+        assertThrows(TransferException.class, () -> service.registerOffer(sameId));
         assertThrows(IllegalArgumentException.class, () -> service.registerOffer(pending));
+        assertThrows(TransferException.class, () -> service.rejectTransfer(UUID.randomUUID()));
+        assertThrows(TransferException.class, () -> service.receiveChunk(id, 0, new byte[] {1}));
+        assertThrows(TransferException.class, () -> service.completeReceive(id));
+        assertEquals(List.of("AWAITING_ACCEPT 0"), recorder.events);
     }
 
-    private Transfer registeredOffer() {
-        Transfer offer = Transfer.incoming(UUID.randomUUID(), "a.txt", 1);
-        offer.moveTo(TransferStatus.AWAITING_ACCEPT);
-        service.registerOffer(offer);
-        return offer;
+    @Test
+    void listenersReceiveFrozenCopies() {
+        UUID id = offer(1);
+        Transfer waiting = recorder.lastTransfer;
+        service.rejectTransfer(id);
+
+        assertEquals(TransferStatus.AWAITING_ACCEPT, waiting.getStatus());
+        assertNull(waiting.getCompletedAt());
+        assertEquals(waiting.getStartedAt(), recorder.lastTransfer.getStartedAt());
+        assertNotNull(recorder.lastTransfer.getCompletedAt());
+        assertThrows(IllegalStateException.class, () -> waiting.moveTo(TransferStatus.FAILED));
+        assertThrows(IllegalStateException.class, () -> waiting.addBytes(1));
     }
 
-    private TransferListener listener(Runnable action) {
-        return new TransferListener() {
+    @Test
+    void isolatesBrokenListenersAndIgnoresDuplicatesAndRemovedOnes() {
+        var service = new TransferServiceImpl();
+        Recorder removed = new Recorder();
+        service.addListener(new Recorder() {
             @Override
             public void onStatusChanged(Transfer transfer) {
-                received.add(transfer.getStatus());
-                action.run();
+                throw new IllegalStateException("broken on purpose");
             }
+        });
+        service.addListener(recorder);
+        service.addListener(recorder);
+        service.addListener(removed);
+        service.removeListener(removed);
 
-            @Override
-            public void onProgress(Transfer transfer) { }
+        service.registerOffer(newOffer(1));
 
+        assertEquals(List.of("AWAITING_ACCEPT 0"), recorder.events);
+        assertEquals(List.of(), removed.events);
+    }
+
+    @Test
+    void aListenerCanAcceptAnOfferAndEventsStayInOrder() {
+        service.addListener(new Recorder() {
             @Override
-            public void onError(Transfer transfer, String message) { }
-        };
+            public void onStatusChanged(Transfer transfer) {
+                if (transfer.getStatus() == TransferStatus.AWAITING_ACCEPT) {
+                    service.acceptTransfer(transfer.getId(), directory);
+                }
+            }
+        });
+        Recorder lastListener = new Recorder();
+        service.addListener(lastListener);
+
+        UUID id = offer(1);
+        service.cancelTransfer(id);
+
+        assertEquals(List.of("AWAITING_ACCEPT 0", "IN_PROGRESS 0", "CANCELLED 0"),
+                lastListener.events);
+    }
+
+    @Test
+    void onlyOneCallWinsWhenAcceptAndRejectRace() throws Exception {
+        try (var executor = Executors.newFixedThreadPool(2)) {
+            for (int i = 0; i < 100; i++) {
+                recorder.events.clear();
+                UUID id = offer(1);
+                var start = new CyclicBarrier(2);
+                var accept = executor.submit(() -> {
+                    start.await(5, TimeUnit.SECONDS);
+                    return succeeds(() -> service.acceptTransfer(id, directory));
+                });
+                var reject = executor.submit(() -> {
+                    start.await(5, TimeUnit.SECONDS);
+                    return succeeds(() -> service.rejectTransfer(id));
+                });
+                boolean accepted = accept.get(10, TimeUnit.SECONDS);
+                assertEquals(!accepted, reject.get(10, TimeUnit.SECONDS));
+                assertEquals(List.of("AWAITING_ACCEPT 0", accepted ? "IN_PROGRESS 0" : "REJECTED 0"),
+                        recorder.events);
+                if (accepted) {
+                    service.cancelTransfer(id);
+                }
+                assertEquals(0, fileCount());
+            }
+        }
+    }
+
+    @Test
+    void onlyOneCallWinsWhenCompleteAndCancelRace() throws Exception {
+        try (var executor = Executors.newFixedThreadPool(2)) {
+            for (int i = 0; i < 100; i++) {
+                recorder.events.clear();
+                UUID id = offer(0);
+                service.acceptTransfer(id, directory);
+                var start = new CyclicBarrier(2);
+                var complete = executor.submit(() -> {
+                    start.await(5, TimeUnit.SECONDS);
+                    return succeeds(() -> service.completeReceive(id));
+                });
+                var cancel = executor.submit(() -> {
+                    start.await(5, TimeUnit.SECONDS);
+                    return succeeds(() -> service.cancelTransfer(id));
+                });
+                boolean completed = complete.get(10, TimeUnit.SECONDS);
+                assertEquals(!completed, cancel.get(10, TimeUnit.SECONDS));
+                assertEquals(List.of("AWAITING_ACCEPT 0", "IN_PROGRESS 0",
+                        completed ? "COMPLETED 0" : "CANCELLED 0"), recorder.events);
+                assertEquals(completed ? 1 : 0, fileCount());
+                if (completed) {
+                    Files.delete(directory.resolve("received.txt"));
+                }
+            }
+        }
+    }
+
+    private UUID offer(long size) {
+        Transfer transfer = newOffer(size);
+        service.registerOffer(transfer);
+        return transfer.getId();
+    }
+
+    private static Transfer newOffer(long size) {
+        Transfer transfer = Transfer.incoming(UUID.randomUUID(), "received.txt", size);
+        transfer.moveTo(TransferStatus.AWAITING_ACCEPT);
+        return transfer;
+    }
+
+    private long fileCount() throws IOException {
+        try (var files = Files.list(directory)) {
+            return files.count();
+        }
+    }
+
+    private static boolean succeeds(Runnable action) {
+        try {
+            action.run();
+            return true;
+        } catch (TransferException e) {
+            return false;
+        }
+    }
+
+    private static class Recorder implements TransferListener {
+        final List<String> events = new CopyOnWriteArrayList<>();
+        volatile Transfer lastTransfer;
+
+        String last() {
+            return events.get(events.size() - 1);
+        }
+
+        @Override
+        public void onStatusChanged(Transfer transfer) {
+            lastTransfer = transfer;
+            events.add(transfer.getStatus() + " " + transfer.getBytesDone());
+        }
+
+        @Override
+        public void onProgress(Transfer transfer) {
+            events.add("progress " + transfer.getBytesDone());
+        }
+
+        @Override
+        public void onError(Transfer transfer, String message) {
+            events.add("error " + transfer.getStatus());
+        }
     }
 }

@@ -13,6 +13,7 @@ public class Transfer {
     private final long totalBytes;
     private final Long contactId;
     private final Instant startedAt;
+    private final boolean frozen;
 
     private volatile long bytesDone;
     private volatile TransferStatus status = TransferStatus.PENDING;
@@ -43,6 +44,20 @@ public class Transfer {
         this.totalBytes = totalBytes;
         this.contactId = contactId;
         this.startedAt = Instant.now();
+        this.frozen = false;
+    }
+
+    private Transfer(Transfer source, Snapshot state) {
+        this.id = source.id;
+        this.fileName = source.fileName;
+        this.direction = source.direction;
+        this.totalBytes = source.totalBytes;
+        this.contactId = source.contactId;
+        this.startedAt = source.startedAt;
+        this.bytesDone = state.bytesDone();
+        this.status = state.status();
+        this.completedAt = state.completedAt();
+        this.frozen = true;
     }
 
     public static Transfer incoming(UUID id, String fileName, long totalBytes) {
@@ -68,10 +83,16 @@ public class Transfer {
         return new Snapshot(status, bytesDone, completedAt);
     }
 
+    /** Returns a read-only copy of the current state, safe to hand to listeners. */
+    Transfer frozenCopy() {
+        return new Transfer(this, snapshot());
+    }
+
     record Snapshot(TransferStatus status, long bytesDone, Instant completedAt) {
     }
 
     public synchronized void moveTo(TransferStatus next) {
+        requireNotFrozen();
         if (next == null || !status.canMoveTo(next)) {
             throw new IllegalStateException(
                     "Invalid transition: " + status + " -> " + next);
@@ -90,6 +111,7 @@ public class Transfer {
     }
 
     public synchronized void addBytes(long bytes) {
+        requireNotFrozen();
         if (bytes <= 0) {
             throw new IllegalArgumentException("Bytes must be positive");
         }
@@ -101,5 +123,11 @@ public class Transfer {
         }
 
         bytesDone += bytes;
+    }
+
+    private void requireNotFrozen() {
+        if (frozen) {
+            throw new IllegalStateException("A frozen transfer copy cannot be changed");
+        }
     }
 }
