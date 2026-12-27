@@ -13,7 +13,7 @@
 TCP socket (M1 NetworkService / PeerConnection)
   -> framing (M2 MessageCodec: TYPE | LENGTH | PAYLOAD)
   -> application payload codec (M2/M7: NOT IMPLEMENTED)
-  -> TransferService orchestration (M7: NOT IMPLEMENTED)
+  -> TransferService orchestration (M7: local reception in TransferServiceImpl, network in #64 and #65)
   -> Crypto/session + safe file receiver + persistence (integration pending)
 ```
 
@@ -99,19 +99,19 @@ All fields are in the exact listed order, with **no padding, trailing optional f
 - `chunkData`: exact bytes in this message; size and sequencing must be validated against offered chunk size, file size and the chosen encryption format.
 - File progress counts **plaintext file bytes**, not ciphertext tags, headers or resends (**PROPOSED**, not currently enforced in `Transfer`).
 
-## 6. Proposed business payloads — DRAFT, NOT IMPLEMENTED
+## 6. Business payloads — AGREED, CODECS NOT IMPLEMENTED
 
-This table is a **candidate specification** based on the M2/M7 team messages; its fields are not implemented or approved.
+M2 and M7 agreed on these fields in #63. The payload codecs are not implemented yet.
 
 | Type | Fields in wire order | Minimum bytes before variable fields | Validation / outstanding issue |
 |---|---|---:|---|
-| `TRANSFER_OFFER` | `UUID transferId`, `utf8 fileName`, `int64 fileSize`, `int32 chunkSize` | 32 + name bytes | Verify fileName, fileSize and chunkSize; SHA-256 field **OPEN**, not included yet |
+| `TRANSFER_OFFER` | `UUID transferId`, `utf8 fileName`, `int64 fileSize`, `int32 chunkSize`, then the signed fields of the #39 contract | 877 + name bytes | Verify fileName, fileSize and chunkSize (65,536). Signed format agreed in #63. No whole-file SHA-256 in v1. |
 | `TRANSFER_ACCEPT` | `UUID transferId` | 16 | Exactly 16 bytes; only for existing pending offer |
-| `TRANSFER_REJECT` | `UUID transferId`, `int32 reasonCode` | 20 | Code registry **OPEN** |
-| `FILE_CHUNK` | `UUID transferId`, `int32 chunkIndex`, `bytes chunkData` | 20 | Rest-of-payload is chunk data; plaintext vs encrypted format **OPEN** |
+| `TRANSFER_REJECT` | `UUID transferId`, `int32 reasonCode` | 20 | Agreed in #63: 1 refused by the user, 2 invalid offer |
+| `FILE_CHUNK` | `UUID transferId`, `int32 chunkIndex`, remaining bytes of encrypted chunk | 20 | M2/M7 agreed on this envelope in #37, including a zero-based index and the 1 MiB limit for the whole payload. The encrypted chunk is the ciphertext followed by the 16-byte GCM tag (#39). |
 | `TRANSFER_COMPLETE` | `UUID transferId` | 16 | Means sender finished sending, **not** proof of receiver success |
-| `TRANSFER_ACK` | **Option A:** `UUID transferId`; **Option B:** UUID + `int32 chunkIndex` | 16 or 20 | **OPEN — one format must be selected before implementation** |
-| `TRANSFER_ERROR` | `UUID transferId`, `int32 errorCode`, `utf8 message` | 24 + message bytes | Code registry, max message bytes, disclosure/privacy **OPEN** |
+| `TRANSFER_ACK` | `UUID transferId`, `int64 totalChunkCount`, 16-byte GCM tag | 40 | Exactly 40 bytes, sent once after publication. Agreed in #63 with the #39 contract. |
+| `TRANSFER_ERROR` | `UUID transferId`, `int32 errorCode`, `utf8 message` | 24 + message bytes | Agreed in #63: 1 cancelled, 2 invalid message, 3 decryption failure, 4 file error. The message has 0 to 1,024 UTF-8 bytes. |
 
 For a `utf8` field, a zero-byte string is permitted by the primitive encoding but **invalid for `fileName`**. UTF-8 payload length checking must happen **before allocating an attacker-controlled byte array**. Apply an explicit limit (255 bytes for fileName; separate proposed upper bound for error text, pending approval).
 
@@ -123,14 +123,9 @@ With an unencrypted `FILE_CHUNK` of 64 KiB of file bytes: `16 (UUID) + 4 (chunkI
 
 A zero-length file is valid in `Transfer`. It has no data chunks. Specify whether it is completed by `TRANSFER_COMPLETE` then final `TRANSFER_ACK`, with a verified empty-file digest if hashes are adopted; never require `addBytes(0)` because the method intentionally rejects nonpositive updates.
 
-## 7. ACK and completion semantics — OPEN
+## 7. ACK and completion semantics — AGREED for v1
 
-Two mutually incompatible candidates were discussed:
-
-- **A — Final ACK (recommended for simpler first version):** sender sends offered chunks then `TRANSFER_COMPLETE`; receiver validates counts, integrity and safe persistence, then replies `TRANSFER_ACK(transferId)`; sender marks completed only on authenticated confirmation according to agreed lifecycle policy.
-- **B — Per-chunk ACK:** receiver acknowledges each chunk via `TRANSFER_ACK(transferId, chunkIndex)` and still needs a defined final completion signal/ACK rule.
-
-The word “recommended” is not team approval. Define ACK behavior on reject/cancel/error, whether messages can be reordered/duplicated, timeout policy, connection loss recovery, and whether retries/resume are supported. **Do not ship a codec that accepts either format implicitly**; pin one grammar and test it.
+M2 and M7 agreed in #37 to send a single ACK after the receiver has validated and published the file. In #63 the team agreed on the authenticated 40-byte ACK of #39. The sender enters `COMPLETED` only after it has verified this ACK. If the connection closes first, or after 1 minute without progress, the sender enters `FAILED` and the receiver keeps the published file. There is no resume in v1: a new attempt uses a new UUID and a new AES key.
 
 ## 8. SHA-256 and encryption integration — OPEN / SECURITY BLOCKER
 
@@ -142,11 +137,11 @@ The word “recommended” is not team approval. Define ACK behavior on reject/c
 
 ## 9. Receiving and persistence — OPEN / integration tasks
 
-Receiver must validate remote metadata with `SafeFileName`, resolve locally within user-selected folder, avoid overwrite even with concurrent arrivals, and ensure partially received files are not treated as complete. `SafeFileName.resolveInside` chooses a candidate but **does not create it**. Final destination reservation/move must not silently replace existing files. Broken symlinks are considered occupied.
+The local receiver uses `SafeFileName` and stages content in the selected destination. Since #53 the writer claims the first available validated candidate by creating its hard link, including when another receive claims a name concurrently. Existing entries, including dangling symlinks, keep their names. The destination must support hard links. The authenticated network path into the local receiver remains open.
 
-SQLite v1 `transfer_records` stores UUID as TEXT, contact FK as nullable INTEGER, `file_size`, `bytes_done`, direction and status, mandatory `started_at` TEXT and optional `completed_at` TEXT. **Implementation discrepancy:** current `Transfer.startedAt` is null until `IN_PROGRESS`, while M5 proposed it should mean creation time in `PENDING`. Change model or write policy only after joint approval; proposed datetime storage format is ISO-8601 UTC.
+SQLite v1 `transfer_records` stores UUID as TEXT, contact FK as nullable INTEGER, `file_size`, `bytes_done`, direction and status, mandatory `started_at` TEXT and optional `completed_at` TEXT. As implemented in #46 for #43, `Transfer.startedAt` is initialized at creation in `PENDING` and is immutable. `completedAt` is set on entry to a terminal state. The repository writes both timestamps as ISO-8601 UTC strings.
 
-Current public `TransferService.sendFile(Path,String)` conflicts with numeric `Long contactId` in `Transfer`, `Contact.id` and SQLite. M5 proposes numeric ID, but **the interface has not been updated** in this archive.
+`Transfer` and `TransferRecord` represent the optional numeric contact ID as `Long`, `Contact.id()` returns a primitive `long`, and SQLite stores a nullable INTEGER foreign key for a transfer record. The public method remains `TransferService.sendFile(Path, String)`. Its proposed numeric parameter and unknown-contact behavior await D-01.
 
 ## 10. Parser and state-machine obligations — PROPOSED tests
 
@@ -163,12 +158,12 @@ For each message type, test exact byte encoding, decoding, rejected truncation, 
 |---|---|---|
 | Fixed 16-byte UUID and big-endian numeric business fields | M2 + M7 | Proposed |
 | Standard UTF-8 int32 length + bytes, strict decoder | M2 + M7 | Proposed |
-| Offer, accept, reject, chunk, complete, error field order (§6) | M2 + M7 | Proposed |
+| Offer, accept, reject, chunk, complete, error field order (§6) | M2 + M7 | Agreed in #63 |
 | 64 KiB plaintext chunk target and maximum permissible file/chunk count | M2 + M7 | Proposed / open limits |
-| ACK final versus per chunk; final success criterion | M2 + M7 | **Open** |
-| Numeric `reasonCode` / `errorCode` registry and message length | M2 + M7 | **Open** |
-| File SHA-256 inclusion and authentication | Crypto + M7 | **Open** |
-| AES-GCM session establishment, nonce/AAD and ciphertext payload | Crypto + M2 + M7 | **Open (security blocker)** |
+| Final ACK after publication | M2 + M7 + Crypto | Timing agreed in #37, authenticated 40-byte format agreed in #63. |
+| Numeric `reasonCode` / `errorCode` registry and message length | M2 + M7 | Agreed in #63 |
+| File SHA-256 inclusion and authentication | Crypto + M7 | Not included in v1 (#63) |
+| AES-GCM session establishment, nonce/AAD and ciphertext payload | Crypto + M2 + M7 | Agreed in #63, implementation in review in #39 |
 | `contactId` API type and `startedAt` semantics | M5 + M7 + UI | Proposed / existing mismatch |
 | Wire compatibility/versioning and interoperability fixtures | All | **Open** |
 
