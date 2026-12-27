@@ -3,7 +3,6 @@ package com.encryptedlan.transfer;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -158,7 +157,7 @@ class TransferPayloadCodecTest {
         assertThrows(IllegalArgumentException.class,
                 () -> codec.encodeError(ID, ReceivePayloadCodec.ERROR_FILE, "x".repeat(1025)));
         assertThrows(IllegalArgumentException.class,
-                () -> codec.encodeError(ID, ReceivePayloadCodec.ERROR_FILE, "\uD800"));
+                () -> codec.encodeError(ID, ReceivePayloadCodec.ERROR_FILE, String.valueOf((char) 0xD800)));
 
         byte[] malformed = codec.encodeError(ID, ReceivePayloadCodec.ERROR_FILE, "x");
         malformed[24] = (byte) 0xC3; // Incomplete two-byte UTF-8 sequence.
@@ -173,6 +172,5 @@ class TransferPayloadCodecTest {
         assertThrows(IllegalArgumentException.class, () -> codec.encodeChunk(null, 0, new byte[17]));
         assertThrows(IllegalArgumentException.class, () -> codec.encodeError(null, 1, ""));
         assertThrows(IllegalArgumentException.class, () -> codec.encodeError(ID, 1, null));
-        assertTrue(true); // Keeps this test focused on the no-exception contract above.
     }
 }
