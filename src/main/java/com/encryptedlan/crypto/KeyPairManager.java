@@ -9,7 +9,12 @@ import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
 import java.security.NoSuchAlgorithmException;
 import java.security.PublicKey;
+import java.security.SecureRandom;
 import java.security.interfaces.RSAPublicKey;
+import java.math.BigInteger;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Date;
 import java.util.Base64;
 import java.util.Arrays;
 import java.util.Enumeration;
@@ -37,10 +42,68 @@ import java.nio.file.attribute.FileAttribute;
 import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.UserPrincipal;
+import org.bouncycastle.asn1.x500.X500Name;
+import org.bouncycastle.asn1.x509.BasicConstraints;
+import org.bouncycastle.asn1.x509.Extension;
+import org.bouncycastle.asn1.x509.KeyUsage;
+import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter;
+import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder;
+import org.bouncycastle.operator.OperatorCreationException;
+import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder;
 
 public final class KeyPairManager {
     // Local import limit, including comments/whitespace; not a network frame limit.
     private static final int MAX_PUBLIC_KEY_INPUT = 16 * 1024;
+
+    /**
+     * First-launch operation: generates RSA-3072 keys, creates a self-signed X.509
+     * storage certificate, and saves a NEW private PKCS12 file before returning.
+     * Uses the same permissions and passphrase rules as {@link #saveIdentity}.
+     * Never loads, replaces or repairs an existing identity; use loadIdentity on
+     * later launches and surface load failures to the user.
+     *
+     * <p>The certificate is a local container, not a CA-issued identity or a trust
+     * decision. Its fixed subject contains no username or other personal data.
+     * It is valid from five minutes before creation through 3650 days afterwards;
+     * this local certificate profile does not change transfer timestamp rules.
+     * RSA generation and disk I/O must run off the JavaFX application thread.
+     * The destination parent must already exist and be controlled by the user.
+     */
+    public Identity createIdentity(Path destination, char[] passphrase) throws CryptoException {
+        Objects.requireNonNull(destination, "Destination must not be null.");
+        Objects.requireNonNull(passphrase, "Passphrase must not be null.");
+        if (passphrase.length == 0) {
+            throw new IllegalArgumentException("Passphrase must not be empty.");
+        }
+        char[] passwordCopy = passphrase.clone();
+        try {
+            Identity identity = new Identity(generate());
+            X509Certificate certificate = createStorageCertificate(identity);
+            saveIdentity(identity, certificate, destination, passwordCopy);
+            return identity;
+        } finally {
+            Arrays.fill(passwordCopy, '\0');
+        }
+    }
+
+    private static X509Certificate createStorageCertificate(Identity identity) throws CryptoException {
+        Instant now = Instant.now();
+        X500Name subject = new X500Name("CN=Encrypted LAN File Transfer");
+        BigInteger serial = new BigInteger(159, new SecureRandom()).add(BigInteger.ONE);
+        try {
+            var builder = new JcaX509v3CertificateBuilder(subject, serial,
+                    Date.from(now.minus(Duration.ofMinutes(5))),
+                    Date.from(now.plus(Duration.ofDays(3650))), subject, identity.publicKey());
+            builder.addExtension(Extension.basicConstraints, true, new BasicConstraints(false));
+            builder.addExtension(Extension.keyUsage, true,
+                    new KeyUsage(KeyUsage.digitalSignature | KeyUsage.keyEncipherment));
+            var signer = new JcaContentSignerBuilder("SHA256withRSA").build(identity.privateKey());
+            // JCA performs signing and conversion; no global BC provider is registered.
+            return new JcaX509CertificateConverter().getCertificate(builder.build(signer));
+        } catch (GeneralSecurityException | OperatorCreationException | IOException e) {
+            throw new CryptoException("Unable to create the local identity certificate.", e);
+        }
+    }
 
     public KeyPair generate() throws CryptoException {
         try {

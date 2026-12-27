@@ -13,6 +13,12 @@
  * They never contain a private key. This public-key encoding is different from
  * the X.509 certificate required for a PKCS12 private-key entry.
  *
+ * <p>{@code KeyPairManager.createIdentity} is the explicit first-launch operation:
+ * it generates RSA-3072, creates a self-signed non-CA X.509 storage certificate,
+ * saves a new protected PKCS12 file and returns the identity. It never replaces
+ * an existing file or runs automatically after a load failure. The certificate
+ * does not establish peer trust. Creation and loading belong on a background thread.
+ *
  * <p>{@code KeyPairManager.saveIdentity} accepts an already supplied, matching
  * X.509 certificate and writes a new passphrase-protected PKCS12 file. It does
  * not generate a certificate. The internal entry alias is {@code identity}.
@@ -112,7 +118,7 @@
  * separate agreement.
  *
  * <h2>Application integration and remaining limits</h2>
- * Certificate creation and startup/UI integration need M5/M6 coordination.
+ * Startup/UI integration of createIdentity/loadIdentity needs M5/M6 coordination.
  * M2/M3/M4/M7 have approved the byte contract, OAEP profile, nonce/AAD layout and
  * final ACK. V1 uses a one-minute inactivity deadline after acceptance, including
  * the ACK wait, independent of the socket timeout; incoming bytes alone do not
