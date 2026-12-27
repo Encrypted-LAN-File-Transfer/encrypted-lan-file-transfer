@@ -26,6 +26,7 @@ public class PeerConnection {
 
     private final Socket socket;
     private final MessageCodec codec;
+    private final MessageCodec.FrameReader frameReader;
     private final InputStream input;
     private final OutputStream output;
     private final Runnable onClose;
@@ -63,6 +64,7 @@ public class PeerConnection {
 
         this.socket = socket;
         this.codec = new MessageCodec();
+        this.frameReader = codec.newFrameReader();
         this.onClose = onClose;
 
         try {
@@ -136,7 +138,7 @@ public class PeerConnection {
 
         try {
 
-            Message message = codec.read(input);
+            Message message = frameReader.read(input);
 
             // Clean EOF: the remote peer closed its connection.
             if (message == null) {

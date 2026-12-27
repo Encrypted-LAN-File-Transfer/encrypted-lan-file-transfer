@@ -29,18 +29,41 @@ public final class TransferServiceImpl implements TransferService, AutoCloseable
     private static final Logger LOGGER = Logger.getLogger(TransferServiceImpl.class.getName());
     private static final long CLOSE_TIMEOUT_SECONDS = 5;
 
+    /**
+     * Tells the connection of a transfer about decisions and endings. Both methods run
+     * under the transfer lock, so they must return at once and must not call the service.
+     */
+    interface IncomingPeer {
+        void accepted();
+
+        void ended(TransferStatus status, boolean serviceClosing);
+    }
+
+    private static final IncomingPeer NO_PEER = new IncomingPeer() {
+        @Override
+        public void accepted() {
+        }
+
+        @Override
+        public void ended(TransferStatus status, boolean serviceClosing) {
+        }
+    };
+
     /** A registered transfer. Its monitor protects every state change. */
     private static final class Entry {
         private final Transfer transfer;
+        private final IncomingPeer peer;
         private IncomingTransfer incoming;
 
-        private Entry(Transfer transfer) {
+        private Entry(Transfer transfer, IncomingPeer peer) {
             this.transfer = transfer;
+            this.peer = peer;
         }
     }
 
     private final Map<UUID, Entry> transfers = new ConcurrentHashMap<>();
     private final CopyOnWriteArrayList<TransferListener> listeners = new CopyOnWriteArrayList<>();
+    private final CopyOnWriteArrayList<Runnable> closeActions = new CopyOnWriteArrayList<>();
     private final ExecutorService eventExecutor;
     private volatile boolean closed;
 
@@ -75,13 +98,18 @@ public final class TransferServiceImpl implements TransferService, AutoCloseable
 
     /** Registers an incoming offer and tells listeners that it awaits a decision. */
     void registerOffer(Transfer transfer) {
+        registerOffer(transfer, NO_PEER);
+    }
+
+    void registerOffer(Transfer transfer, IncomingPeer peer) {
         Objects.requireNonNull(transfer, "transfer");
+        Objects.requireNonNull(peer, "peer");
         if (transfer.getDirection() != Direction.RECEIVE
                 || transfer.getStatus() != TransferStatus.AWAITING_ACCEPT) {
             throw new IllegalArgumentException("Expected an incoming transfer awaiting acceptance");
         }
 
-        Entry entry = new Entry(transfer);
+        Entry entry = new Entry(transfer, peer);
         synchronized (entry) {
             if (transfers.putIfAbsent(transfer.getId(), entry) != null) {
                 throw new TransferException("Transfer already registered: " + transfer.getId());
@@ -106,6 +134,7 @@ public final class TransferServiceImpl implements TransferService, AutoCloseable
                 throw failed(entry, "Could not prepare the destination folder", e);
             }
             queueStatus(entry.transfer);
+            entry.peer.accepted();
         });
     }
 
@@ -167,8 +196,16 @@ public final class TransferServiceImpl implements TransferService, AutoCloseable
 
     /** Fails a transfer after an outside problem, such as a lost connection or a bad chunk. */
     void failTransfer(UUID transferId, String message) {
+        failTransfer(transferId, null, message);
+    }
+
+    /** Same, but only if the transfer belongs to this peer. A null peer matches any transfer. */
+    void failTransfer(UUID transferId, IncomingPeer peer, String message) {
         Objects.requireNonNull(message, "message");
         update(transferId, entry -> {
+            if (peer != null && entry.peer != peer) {
+                throw new TransferException("The transfer belongs to another connection");
+            }
             if (entry.incoming == null) {
                 entry.transfer.moveTo(TransferStatus.FAILED);
             } else {
@@ -182,9 +219,15 @@ public final class TransferServiceImpl implements TransferService, AutoCloseable
         });
     }
 
+    /** Adds work to do when the service closes, after the transfers and before the last events. */
+    void onClose(Runnable action) {
+        closeActions.add(Objects.requireNonNull(action, "action"));
+    }
+
     /**
-     * Fails every unfinished transfer, removes its temporary file, and waits a few seconds
-     * for listeners to receive the last events. Do not call it from a listener.
+     * Fails every unfinished transfer, removes its temporary file, closes the incoming
+     * connections, and waits a few seconds for listeners to receive the last events. Call it
+     * after {@code NetworkService.stop()}. Do not call it from a listener.
      */
     @Override
     public void close() {
@@ -196,6 +239,8 @@ public final class TransferServiceImpl implements TransferService, AutoCloseable
                 // Another call finished this transfer first.
             }
         }
+
+        closeActions.forEach(Runnable::run);
 
         eventExecutor.shutdown();
         try {
@@ -230,6 +275,7 @@ public final class TransferServiceImpl implements TransferService, AutoCloseable
     private void finished(Entry entry) {
         transfers.remove(entry.transfer.getId(), entry);
         queueStatus(entry.transfer);
+        entry.peer.ended(entry.transfer.getStatus(), closed);
     }
 
     private TransferException failed(Entry entry, String message, Exception cause) {

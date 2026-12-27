@@ -87,6 +87,115 @@ public class MessageCodec {
     }
 
     /**
+     * Creates a stateful frame reader for a single input stream.
+     *
+     * <p>Unlike {@link #read(InputStream)}, this reader preserves partial
+     * header and payload bytes when a read is interrupted by a timeout.
+     * Reuse the same instance for every read from the same connection.</p>
+     */
+    public FrameReader newFrameReader() {
+        return new FrameReader();
+    }
+
+    /**
+     * Incremental reader whose state survives SocketTimeoutException.
+     * It must not be shared between different input streams.
+     */
+    public static final class FrameReader {
+
+        private final byte[] header = new byte[5];
+        private int headerBytesRead;
+        private byte[] payload;
+        private int payloadBytesRead;
+        private MessageType type;
+
+        /**
+         * Reads one complete frame, retaining all successfully read bytes
+         * if the underlying stream times out before the frame is complete.
+         *
+         * @return the next message, or null on EOF before a new frame starts
+         */
+        public Message read(InputStream input) throws IOException {
+            if (input == null) {
+                throw new IllegalArgumentException("Input stream cannot be null");
+            }
+
+            while (headerBytesRead < header.length) {
+                int count = input.read(
+                        header,
+                        headerBytesRead,
+                        header.length - headerBytesRead
+                );
+
+                if (count == -1) {
+                    if (headerBytesRead == 0) {
+                        return null;
+                    }
+                    throw new java.io.EOFException("Incomplete message header");
+                }
+
+                if (count == 0) {
+                    continue;
+                }
+
+                headerBytesRead += count;
+            }
+
+            if (type == null) {
+                int typeCode = header[0] & 0xFF;
+                try {
+                    type = MessageType.fromCode(typeCode);
+                } catch (IllegalArgumentException e) {
+                    throw new IOException("Unknown message type: " + typeCode, e);
+                }
+
+                int payloadLength =
+                        ((header[1] & 0xFF) << 24)
+                        | ((header[2] & 0xFF) << 16)
+                        | ((header[3] & 0xFF) << 8)
+                        | (header[4] & 0xFF);
+
+                if (payloadLength < 0 || payloadLength > MAX_PAYLOAD_SIZE) {
+                    throw new IOException(
+                            "Invalid payload length: " + payloadLength
+                    );
+                }
+
+                payload = new byte[payloadLength];
+            }
+
+            while (payloadBytesRead < payload.length) {
+                int count = input.read(
+                        payload,
+                        payloadBytesRead,
+                        payload.length - payloadBytesRead
+                );
+
+                if (count == -1) {
+                    throw new java.io.EOFException("Incomplete message payload");
+                }
+
+                if (count == 0) {
+                    continue;
+                }
+
+                payloadBytesRead += count;
+            }
+
+            Message message = new Message(type, payload);
+            reset();
+            return message;
+        }
+
+        private void reset() {
+            headerBytesRead = 0;
+            payload = null;
+            payloadBytesRead = 0;
+            type = null;
+        }
+    }
+
+    /**
      * Reads and decodes one complete message from an input stream.
      *
      * <p>The method reads the message type first, validates it,

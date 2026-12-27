@@ -729,4 +729,57 @@ class TransferRecordRepositoryTest {
         assertEquals(unrelated, loadedUnrelated);
         assertNull(loadedLinked.contactId());
     }
+
+    // M5-18: idempotent automatic history persistence
+
+    @Test
+    void shouldInsertNewRecordIfAbsent() throws SQLException {
+        TransferRecord record = createRecord();
+        assertTrue(repository.insertIfAbsent(record));
+        assertEquals(1, repository.findAll().size());
+        assertEquals(record.transferId(), repository.findAll().get(0).transferId());
+    }
+
+    @Test
+    void shouldIgnoreDuplicateWithoutChangingOriginal() throws SQLException {
+        TransferRecord record = createRecord();
+        TransferRecord saved = repository.insert(record);
+        assertFalse(repository.insertIfAbsent(record));
+        assertEquals(List.of(saved), repository.findAll());
+    }
+
+    @Test
+    void shouldKeepExistingContactWhenInsertingIfAbsent() throws Exception {
+        Contact contact = createAndSaveContact();
+        TransferRecord record = recordForContact(contact.id());
+        assertTrue(repository.insertIfAbsent(record));
+        assertEquals(contact.id(), repository.findAll().get(0).contactId());
+    }
+
+    @Test
+    void shouldInsertWithNullContactWhenContactWasDeleted() throws Exception {
+        Contact contact = createAndSaveContact();
+        TransferRecord record = recordForContact(contact.id());
+        assertTrue(new ContactRepository(database).deleteById(contact.id()));
+        assertTrue(repository.insertIfAbsent(record));
+        assertEquals(1, repository.findAll().size());
+        assertNull(repository.findAll().get(0).contactId());
+        assertEquals(record.transferId(), repository.findAll().get(0).transferId());
+    }
+
+    @Test
+    void shouldPropagateUnexpectedSqlError() throws SQLException {
+        try (var connection = database.getConnection();
+             var statement = connection.createStatement()) {
+            statement.execute("DROP TABLE transfer_records");
+        }
+        assertThrows(SQLException.class,
+                () -> repository.insertIfAbsent(createRecord()));
+    }
+
+    private TransferRecord recordForContact(Long contactId) {
+        return new TransferRecord(null, UUID.randomUUID(), contactId,
+                "report.pdf", 1024L, 1024L, Direction.SEND,
+                TransferStatus.COMPLETED, STARTED_AT, COMPLETED_AT);
+    }
 }
