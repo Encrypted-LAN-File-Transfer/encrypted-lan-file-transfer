@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 TESTS = (
     "IncomingConnectionHandlerTest,OutgoingFileSenderTest,TransferPayloadCodecTest,"
     "PeerConnectionTest,TransferHeaderTest,FinalAckAuthenticatorTest,"
-    "SignedTransferIntegrationTest,KeyPairManagerTest,CryptoArchitectureTest"
+    "SignedTransferIntegrationTest,KeyPairManagerTest,IdentityCreationTest,CryptoArchitectureTest"
 )
 
 
@@ -45,7 +45,7 @@ def inside(root, name):
 
 def same_content(name, left, right):
     # git archive may apply Windows checkout line endings to text files.
-    if left is not None and right is not None and Path(name).suffix in (".java", ".md", ".py", ".txt"):
+    if left is not None and right is not None and Path(name).suffix in (".java", ".md", ".py", ".txt", ".xml"):
         return left.replace(b"\r\n", b"\n") == right.replace(b"\r\n", b"\n")
     return left == right
 
@@ -66,7 +66,7 @@ def overlay_m3(root, m3, m7, allow_doc_conflicts):
     document_conflicts = []
     other_modules = []
     for name in filter(None, names):
-        if not name.startswith(allowed):
+        if name != "pom.xml" and not name.startswith(allowed):
             # M3 may have merged newer develop commits. Other modules come from
             # the pinned M2/M7 snapshots, not from the M3 component overlay.
             other_modules.append(name)
@@ -85,6 +85,8 @@ def overlay_m3(root, m3, m7, allow_doc_conflicts):
             continue
         if not compatible:
             raise RuntimeError(f"M3 overlay conflicts with another branch: {name}")
+        # The M3 certificate builder needs its declared Maven dependency too.
+        # The same compatibility check refuses to overwrite divergent M2/M7 POM edits.
         if updated is None:
             if path.exists():
                 path.unlink()

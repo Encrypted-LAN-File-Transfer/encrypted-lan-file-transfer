@@ -14,7 +14,7 @@ dépendance inverse de Crypto vers le réseau ou le transfert.
 | Classe | Pourquoi elle existe | État |
 | --- | --- | --- |
 | `CryptoException` | Signaler un échec cryptographique et conserver sa cause technique | Implémentée et testée |
-| `KeyPairManager` | Générer RSA-3072, importer/exporter la clé publique et sauvegarder/recharger une identité PKCS12 protégée | Implémenté et testé ; certificat à fournir |
+| `KeyPairManager` | Créer l'identité RSA-3072 avec son certificat local et son PKCS12 protégé, importer/exporter la clé publique, sauvegarder/recharger l'identité | API de premier lancement `createIdentity` ajoutée ; voir le guide ci-dessous |
 | `Fingerprint` | Identifier une clé publique par son SHA-256 et l'afficher en majuscules par groupes de quatre | Implémenté et testé |
 | `Identity` | Réunir les clés publique/privée RSA-3072 correspondantes et leur empreinte | Implémentée et testée |
 | `SignatureUtil` | Signer des octets avec la clé privée et vérifier avec la clé publique | Implémenté et testé |
@@ -71,6 +71,11 @@ L'UTF-8 invalide reste refusé. Cette limite locale ne modifie pas les formats r
 
 ### Avant la réception
 
+- Au premier lancement confirmé par l'utilisateur, appeler
+  `KeyPairManager.createIdentity(path, passphrase)` hors du thread JavaFX.
+  La méthode crée la clé, son certificat X.509 auto-signé et le PKCS12 protégé,
+  puis retourne l'identité utilisable. Elle ne remplace jamais un fichier existant.
+  Voir le [contrat de démarrage M5/M6](identity-startup.md).
 - Charger l'identité locale avec `KeyPairManager.loadIdentity(path, passphrase)`.
   Le chargement ne crée ni ne remplace une identité en cas d'erreur.
 - Récupérer la clé du contact attendu depuis une source de confiance. M5 expose
@@ -175,6 +180,8 @@ dans les **copies** des tests réseau M7. Si elles utilisent déjà le vrai code
 elles restent inchangées ; ce mode est enregistré comme `already-production`.
 Les helpers de messages bruts restent disponibles. Le banc applique les changements
 Java M3 seulement si cela n'écrase aucune modification différente de M2/M7.
+Le `pom.xml` M3 est également appliqué pour fournir la dépendance de création
+X.509 ; une modification divergente du POM M2/M7 bloque ce passage pour revue.
 Les documents et les changements d'autres modules présents dans la branche M3
 ne sont pas superposés : ces modules proviennent des snapshots M2/M7. Les fichiers
 ignorés sont listés dans le rapport. Les références peuvent être fixées avec `--m2-ref`,
@@ -228,9 +235,10 @@ l'essai de l'application JavaFX entre deux ordinateurs.
   résolu et le contrôle combiné passe. L'envoi #65 est fusionné ; restent le wiring
   de l'application et les quotas. La v1 accepte un cache anti-rejeu non
   persistant et n'ajoute pas de hash du fichier complet.
-- **M5/M6** : fournir la création initiale du certificat/PKCS12, les chemins et
-  l'écran de passphrase. `saveIdentity` exige un certificat X.509 correspondant
-  et ne le fabrique pas. Aucun mot de passe ne doit figurer dans les logs.
+- **M5/M6** : raccorder `createIdentity(path, passphrase)` au premier lancement,
+  le chemin configuré et l'écran de passphrase. La création du certificat local
+  est désormais fournie par M3 ; `saveIdentity` reste disponible pour un certificat
+  fourni séparément. Aucun mot de passe ne doit figurer dans les logs.
 - **M7** : la réception #64 et l'envoi #65 sont fusionnés et le contrôle avec le
   vrai codec M2 passe. Le wiring et un essai avec deux
   instances de l'application restent à terminer avec les propriétaires.
