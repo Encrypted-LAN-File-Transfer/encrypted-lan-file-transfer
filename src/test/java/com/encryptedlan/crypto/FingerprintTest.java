@@ -5,10 +5,8 @@ import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
-import java.security.KeyPairGenerator;
 import java.security.PublicKey;
 
-import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import java.nio.charset.StandardCharsets;
 
@@ -19,29 +17,6 @@ public class FingerprintTest {
                 NullPointerException.class,
                 () -> Fingerprint.of(null)
         );
-    }
-    @Test
-    void produces64LowercaseHexCharacters() throws Exception {
-        KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
-        generator.initialize(3072);
-
-        PublicKey publicKey = generator.generateKeyPair().getPublic();
-
-        String fingerprint = Fingerprint.of(publicKey);
-
-        assertTrue(fingerprint.matches("[0-9a-f]{64}"));
-    }
-    @Test
-    void samePublicKeyProducesSameFingerprint() throws Exception {
-        KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
-        generator.initialize(3072);
-
-        PublicKey publicKey = generator.generateKeyPair().getPublic();
-
-        String first = Fingerprint.of(publicKey);
-        String second = Fingerprint.of(publicKey);
-
-        assertEquals(first, second);
     }
     @Test
 

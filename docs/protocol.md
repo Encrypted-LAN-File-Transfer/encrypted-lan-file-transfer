@@ -2,7 +2,7 @@
 
 **Project:** Encrypted LAN File Transfer  
 **Baseline:** uploaded `encrypted-lan-file-transfer-develop (4).zip`, reviewed 2026-11-20  
-**Status:** **DRAFT — framing is implemented; application payload layouts are proposed and require joint M2/M7/Crypto approval**  
+**Status:** **FRAMING AND M2 BINARY PAYLOAD CODEC IMPLEMENTED — signed offer and authenticated ACK remain separate M3/M4 contracts; cross-team integration approval is still required**  
 **Related:** `docs/decisions.md`, `MessageCodec`, `MessageType`, `PeerConnection`
 
 > **Status markers:** **IMPLEMENTED** = present in archive; **PROPOSED** = precise candidate for future byte-compatible implementation; **OPEN** = unresolved, must not be silently assumed. This specification distinguishes transport framing from business payload encoding.
@@ -12,8 +12,8 @@
 ```text
 TCP socket (M1 NetworkService / PeerConnection)
   -> framing (M2 MessageCodec: TYPE | LENGTH | PAYLOAD)
-  -> application payload codec (M2/M7: NOT IMPLEMENTED)
-  -> TransferService orchestration (M7: NOT IMPLEMENTED)
+  -> application payload codec (M2: implemented; M7 integration in progress)
+  -> TransferService orchestration (M7: local reception in TransferServiceImpl, network in #64 and #65)
   -> Crypto/session + safe file receiver + persistence (integration pending)
 ```
 
@@ -73,7 +73,7 @@ Numeric codes are explicit enum values, not ordinals. Existing assignments must 
 
 ## 3. Why a separate business-payload contract is required
 
-**IMPLEMENTED:** `Message.getType()` and `getPayload()` expose type and opaque bytes. **NOT IMPLEMENTED:** any class serializing offer/accept/reject/chunk/complete/ack/error metadata. Framing examples cannot be consumed as transfer messages without the agreed business structure and validation.
+**IMPLEMENTED:** `Message.getType()` and `getPayload()` expose type and opaque bytes. M2 now implements the agreed ACCEPT, REJECT, FILE_CHUNK, COMPLETE and ERROR payload layouts in `TransferPayloadCodec`; see §12. The signed OFFER and authenticated final ACK remain outside this codec and belong to the M3/M4 contract.
 
 ## 4. Common primitive encodings — PROPOSED
 
@@ -99,54 +99,49 @@ All fields are in the exact listed order, with **no padding, trailing optional f
 - `chunkData`: exact bytes in this message; size and sequencing must be validated against offered chunk size, file size and the chosen encryption format.
 - File progress counts **plaintext file bytes**, not ciphertext tags, headers or resends (**PROPOSED**, not currently enforced in `Transfer`).
 
-## 6. Proposed business payloads — DRAFT, NOT IMPLEMENTED
+## 6. Business payloads — team-agreed contracts; M2 codec partially implemented
 
-This table is a **candidate specification** based on the M2/M7 team messages; its fields are not implemented or approved.
+M2 and M7 agreed on the business payload contracts in #63. M2 implements ACCEPT, REJECT, FILE_CHUNK, COMPLETE and ERROR in `TransferPayloadCodec` (§12). The signed OFFER and authenticated ACK remain separate M3/M4 contracts; this table records the cross-module contract, not the scope of the M2 codec.
 
 | Type | Fields in wire order | Minimum bytes before variable fields | Validation / outstanding issue |
 |---|---|---:|---|
-| `TRANSFER_OFFER` | `UUID transferId`, `utf8 fileName`, `int64 fileSize`, `int32 chunkSize` | 32 + name bytes | Verify fileName, fileSize and chunkSize; SHA-256 field **OPEN**, not included yet |
-| `TRANSFER_ACCEPT` | `UUID transferId` | 16 | Exactly 16 bytes; only for existing pending offer |
-| `TRANSFER_REJECT` | `UUID transferId`, `int32 reasonCode` | 20 | Code registry **OPEN** |
-| `FILE_CHUNK` | `UUID transferId`, `int32 chunkIndex`, `bytes chunkData` | 20 | Rest-of-payload is chunk data; plaintext vs encrypted format **OPEN** |
-| `TRANSFER_COMPLETE` | `UUID transferId` | 16 | Means sender finished sending, **not** proof of receiver success |
-| `TRANSFER_ACK` | **Option A:** `UUID transferId`; **Option B:** UUID + `int32 chunkIndex` | 16 or 20 | **OPEN — one format must be selected before implementation** |
-| `TRANSFER_ERROR` | `UUID transferId`, `int32 errorCode`, `utf8 message` | 24 + message bytes | Code registry, max message bytes, disclosure/privacy **OPEN** |
+| `TRANSFER_OFFER` | `UUID transferId`, `utf8 fileName`, `int64 fileSize`, `int32 chunkSize`, then the signed fields of the #39 contract | 877 + name bytes | Verify fileName, fileSize and chunkSize (65,536). Signed format agreed in #63. No whole-file SHA-256 in v1. |
+| `TRANSFER_ACCEPT` | `UUID transferId` | 16 | Implemented by M2 (§12): exactly 16 bytes; only for an existing pending offer |
+| `TRANSFER_REJECT` | `UUID transferId`, `int32 reasonCode` | 20 | Implemented by M2 (§12): 1 refused by the user, 2 invalid offer |
+| `FILE_CHUNK` | `UUID transferId`, `int32 chunkIndex`, remaining bytes of encrypted chunk | 37 | Implemented by M2 (§12): nonnegative zero-based index; encrypted bytes are ciphertext followed by the 16-byte GCM tag; total payload is limited to 1 MiB. |
+| `TRANSFER_COMPLETE` | `UUID transferId` | 16 | Implemented by M2 (§12): means sender finished sending, **not** proof of receiver success |
+| `TRANSFER_ACK` | `UUID transferId`, `int64 totalChunkCount`, 16-byte GCM tag | 40 | Separate authenticated M3/M4 contract: exactly 40 bytes, sent once after publication; agreed in #63 with the #39 contract. Not implemented by `TransferPayloadCodec`. |
+| `TRANSFER_ERROR` | `UUID transferId`, `int32 errorCode`, `utf8 message` | 24 + message bytes | Implemented by M2 (§12): 1 cancelled, 2 invalid message, 3 decryption failure, 4 file error; message is 0 to 1,024 UTF-8 bytes. |
 
 For a `utf8` field, a zero-byte string is permitted by the primitive encoding but **invalid for `fileName`**. UTF-8 payload length checking must happen **before allocating an attacker-controlled byte array**. Apply an explicit limit (255 bytes for fileName; separate proposed upper bound for error text, pending approval).
 
-### 6.1 Payload sizes — PROPOSED example, no encryption assumed
+### 6.1 Encrypted payload size example
 
-With an unencrypted `FILE_CHUNK` of 64 KiB of file bytes: `16 (UUID) + 4 (chunkIndex) + 65,536 (data) = 65,556 bytes` of payload. Add 5-byte framing header to get **65,561 bytes** on TCP. This is below M2's 1 MiB payload limit. **Encrypted chunk overhead is not specified and must not be guessed as part of this format.**
+For a `FILE_CHUNK` carrying 65,536 plaintext bytes, AES-GCM produces 65,536 ciphertext bytes plus a 16-byte authentication tag. The payload is therefore `16 (UUID) + 4 (chunkIndex) + 65,536 (ciphertext) + 16 (tag) = 65,572 bytes`; adding the 5-byte framing header gives **65,577 bytes** on TCP. This remains below M2's 1 MiB payload limit.
 
 ### 6.2 Zero-byte files — OPEN completion policy
 
 A zero-length file is valid in `Transfer`. It has no data chunks. Specify whether it is completed by `TRANSFER_COMPLETE` then final `TRANSFER_ACK`, with a verified empty-file digest if hashes are adopted; never require `addBytes(0)` because the method intentionally rejects nonpositive updates.
 
-## 7. ACK and completion semantics — OPEN
+## 7. ACK and completion semantics — AGREED for v1
 
-Two mutually incompatible candidates were discussed:
-
-- **A — Final ACK (recommended for simpler first version):** sender sends offered chunks then `TRANSFER_COMPLETE`; receiver validates counts, integrity and safe persistence, then replies `TRANSFER_ACK(transferId)`; sender marks completed only on authenticated confirmation according to agreed lifecycle policy.
-- **B — Per-chunk ACK:** receiver acknowledges each chunk via `TRANSFER_ACK(transferId, chunkIndex)` and still needs a defined final completion signal/ACK rule.
-
-The word “recommended” is not team approval. Define ACK behavior on reject/cancel/error, whether messages can be reordered/duplicated, timeout policy, connection loss recovery, and whether retries/resume are supported. **Do not ship a codec that accepts either format implicitly**; pin one grammar and test it.
+M2 and M7 agreed in #37 to send a single ACK after the receiver has validated and published the file. In #63 the team agreed on the authenticated 40-byte ACK of #39. The sender enters `COMPLETED` only after it has verified this ACK. If the connection closes first, or after 1 minute without progress, the sender enters `FAILED` and the receiver keeps the published file. There is no resume in v1: a new attempt uses a new UUID and a new AES key.
 
 ## 8. SHA-256 and encryption integration — OPEN / SECURITY BLOCKER
 
 `Fingerprint` currently calculates SHA-256 for **public keys**, not files. No whole-file digest or file-digest field is in the implemented protocol. If file SHA-256 is adopted, specify where the 32 digest bytes are conveyed, whether they are authenticated, and when verification occurs before final ACK. A plain attacker-controlled hash offers no strong authenticity by itself.
 
-`AesGcmChunkCipher` offers AES-GCM chunk primitives with caller-supplied key, nonce, AAD and returns ciphertext with GCM tag. The archive does **not** define secure peer identity authentication, key exchange, session key derivation, per-chunk nonce uniqueness, AAD or replay defense. The `FILE_CHUNK` bytes must not be declared encrypted until Crypto/M2/M7 document and test the complete layout.
+`AesGcmChunkCipher` offers AES-GCM chunk primitives with caller-supplied key, nonce and AAD, and returns ciphertext with a GCM tag. The agreed `FILE_CHUNK` payload carries ciphertext followed by that 16-byte tag, and M2 validates the payload envelope. However, secure peer identity authentication, key exchange, session key derivation, per-chunk nonce uniqueness, AAD binding and replay defense still require the Crypto/M3/M4 integration contract and tests.
 
 **Security requirement before integration:** Crypto owner must sign off on key/session establishment, unique nonces for every encryption under one key, binding at least transfer ID and chunk index to authenticated data, and handling authentication failures. Do not transmit raw secret keys or reuse a nonce under a key.
 
 ## 9. Receiving and persistence — OPEN / integration tasks
 
-Receiver must validate remote metadata with `SafeFileName`, resolve locally within user-selected folder, avoid overwrite even with concurrent arrivals, and ensure partially received files are not treated as complete. `SafeFileName.resolveInside` chooses a candidate but **does not create it**. Final destination reservation/move must not silently replace existing files. Broken symlinks are considered occupied.
+The local receiver uses `SafeFileName` and stages content in the selected destination. Since #53 the writer claims the first available validated candidate by creating its hard link, including when another receive claims a name concurrently. Existing entries, including dangling symlinks, keep their names. The destination must support hard links. The authenticated network path into the local receiver remains open.
 
-SQLite v1 `transfer_records` stores UUID as TEXT, contact FK as nullable INTEGER, `file_size`, `bytes_done`, direction and status, mandatory `started_at` TEXT and optional `completed_at` TEXT. **Implementation discrepancy:** current `Transfer.startedAt` is null until `IN_PROGRESS`, while M5 proposed it should mean creation time in `PENDING`. Change model or write policy only after joint approval; proposed datetime storage format is ISO-8601 UTC.
+SQLite v1 `transfer_records` stores UUID as TEXT, contact FK as nullable INTEGER, `file_size`, `bytes_done`, direction and status, mandatory `started_at` TEXT and optional `completed_at` TEXT. As implemented in #46 for #43, `Transfer.startedAt` is initialized at creation in `PENDING` and is immutable. `completedAt` is set on entry to a terminal state. The repository writes both timestamps as ISO-8601 UTC strings.
 
-Current public `TransferService.sendFile(Path,String)` conflicts with numeric `Long contactId` in `Transfer`, `Contact.id` and SQLite. M5 proposes numeric ID, but **the interface has not been updated** in this archive.
+`Transfer` and `TransferRecord` represent the optional numeric contact ID as `Long`, `Contact.id()` returns a primitive `long`, and SQLite stores a nullable INTEGER foreign key for a transfer record. The public method remains `TransferService.sendFile(Path, String)`. Its proposed numeric parameter and unknown-contact behavior await D-01.
 
 ## 10. Parser and state-machine obligations — PROPOSED tests
 
@@ -163,13 +158,58 @@ For each message type, test exact byte encoding, decoding, rejected truncation, 
 |---|---|---|
 | Fixed 16-byte UUID and big-endian numeric business fields | M2 + M7 | Proposed |
 | Standard UTF-8 int32 length + bytes, strict decoder | M2 + M7 | Proposed |
-| Offer, accept, reject, chunk, complete, error field order (§6) | M2 + M7 | Proposed |
+| Offer, accept, reject, chunk, complete, error field order (§6) | M2 + M7 | Agreed in #63 |
 | 64 KiB plaintext chunk target and maximum permissible file/chunk count | M2 + M7 | Proposed / open limits |
-| ACK final versus per chunk; final success criterion | M2 + M7 | **Open** |
-| Numeric `reasonCode` / `errorCode` registry and message length | M2 + M7 | **Open** |
-| File SHA-256 inclusion and authentication | Crypto + M7 | **Open** |
-| AES-GCM session establishment, nonce/AAD and ciphertext payload | Crypto + M2 + M7 | **Open (security blocker)** |
+| Final ACK after publication | M2 + M7 + Crypto | Timing agreed in #37, authenticated 40-byte format agreed in #63. |
+| Numeric `reasonCode` / `errorCode` registry and message length | M2 + M7 | Agreed in #63 |
+| File SHA-256 inclusion and authentication | Crypto + M7 | Not included in v1 (#63) |
+| AES-GCM session establishment, nonce/AAD and ciphertext payload | Crypto + M2 + M7 | Agreed in #63, implementation in review in #39 |
 | `contactId` API type and `startedAt` semantics | M5 + M7 + UI | Proposed / existing mismatch |
 | Wire compatibility/versioning and interoperability fixtures | All | **Open** |
 
-**Approval record:** pending. No encoded M2/M7 application payload can be called wire-compatible or production-secure before the above decisions and implementation/tests are completed.
+**Approval record:** cross-team integration approval remains pending. The M2 framing and the five payload formats in §12 are implemented, and several business fields are agreed in #63. Open items, signed OFFER/authenticated ACK integration, interoperability testing and the complete security design must still be reviewed before the overall protocol can be called production-ready.
+
+## 12. M2 payload codec — IMPLEMENTED on `feature/m2-framing-protocol`
+
+The implementation is `com.encryptedlan.transfer.TransferPayloadCodec`, which
+implements both M7 interfaces: `SendPayloadCodec` and `ReceivePayloadCodec`.
+It encodes/decodes application payload bytes only; `MessageCodec` continues to
+own the outer TYPE/LENGTH frame. All integer fields are big-endian.
+
+| Message | Payload layout | Exact/maximum size |
+|---|---|---:|
+| `TRANSFER_ACCEPT` | UUID16 | exactly 16 bytes |
+| `TRANSFER_REJECT` | UUID16 + reasonCode int32 | exactly 20 bytes; reason 1 or 2 |
+| `FILE_CHUNK` | UUID16 + index int32 + encrypted bytes | 37 bytes minimum; 1 MiB maximum total payload |
+| `TRANSFER_COMPLETE` | UUID16 | exactly 16 bytes |
+| `TRANSFER_ERROR` | UUID16 + errorCode int32 + messageLength int32 + UTF-8 message | 24..1048 bytes; message 0..1024 UTF-8 bytes |
+
+UUID bytes are the most-significant 64-bit value followed by the least-significant
+64-bit value. `FILE_CHUNK` indices must be nonnegative. The encrypted chunk
+contains ciphertext followed by its 16-byte AES-GCM tag; a nonempty plaintext
+chunk therefore has at least 17 encrypted bytes. The codec caps the complete
+chunk payload at the existing 1 MiB M2 frame-payload limit, including its
+20-byte UUID/index prefix. The upper transfer layer still validates the actual
+chunk index, expected plaintext/ciphertext size and transfer state against the
+authenticated offer.
+
+Reject reason codes: `1 = REJECT_BY_USER`, `2 = REJECT_INVALID_OFFER`.
+Error codes: `1 = ERROR_CANCELLED`, `2 = ERROR_INVALID_MESSAGE`,
+`3 = ERROR_DECRYPTION`, `4 = ERROR_FILE`. An empty error message is valid.
+
+Decoder behavior is strict: exact fixed lengths, no trailing bytes, no unknown
+reason/error codes, no negative chunk index, no invalid declared message length,
+and no malformed UTF-8. Encoder arguments are validated and invalid arguments
+raise `IllegalArgumentException`; malformed received payloads raise
+`IOException`. The decoder copies encrypted chunk bytes out of the input
+payload. No remote length is used for an allocation until it has been bounded.
+
+The two interface files in this branch intentionally match the definitions
+introduced in M7 PR #65. One implementation class handles the overlapping
+`encodeError` and `decodeError` methods; there is no duplicate error codec.
+
+**Not implemented by this class:** signed `TRANSFER_OFFER`, authenticated
+`TRANSFER_ACK`, crypto verification, file publication, chunk ordering, and
+transfer lifecycle. Those remain responsibilities of M3/M4/M7 as documented
+above. The current payload codec does not make the whole transfer protocol
+approved or production-ready by itself.

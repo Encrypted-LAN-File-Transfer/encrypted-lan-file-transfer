@@ -18,7 +18,7 @@
 | Crypto | `KeyPairManager`, `Fingerprint`, `SessionKey`, `AesGcmChunkCipher` | Crypto primitives exist; **peer authentication, key exchange, nonce derivation and secure session integration are not established by these classes**. |
 | M5 contacts | `Contact`, `ContactService`, `ContactServiceImpl`, `ContactRepository` | Contact identity and address book. |
 | M5 persistence | `Database`, `schema.sql`, `ContactRepository`, `TransferRecord`, `TransferRecordRepository` | SQLite initialization, contacts persistence, transfer history storage and retention after contact deletion. Automatic history insertion is developed on the M5-18 draft branch; runtime integration is pending. |
-| M7 transfer | `Transfer`, `TransferStatus`, `SafeFileName`, `TransferException`, `TransferService` and `TransferListener` interfaces | Transfer state, file-name safety; **no `TransferServiceImpl`, file receiver/writer, payload codec or end-to-end pipeline**. |
+| M7 transfer | `Transfer`, `TransferStatus`, `SafeFileName`, `IncomingTransfer`, `IncomingFileWriter`, `TransferException`, `TransferService`, `TransferServiceImpl` and `TransferListener` | Transfer state, safe file names, local reception and the service that coordinates it (#61). `sendFile` is not supported by this version of the service. Network reception (#64), sending (#65), the payload codecs and the `MainApp` wiring are pending. |
 | UI | `MainApp` | UI exists; transfer/contact demo data and simulated actions are present; not evidence of end-to-end integration. |
 
 **IMPLEMENTED:** The M1 connection limit is **10 connections total** (incoming + outgoing) per `NetworkServiceImp` instance, through a shared `ConnectionLimiter`. The configurable limiter default is also 10. An established connection is not the same as an active transfer; **no global maximum concurrent transfers is implemented**. M1 sets a 5,000 ms connect timeout and a 30,000 ms socket-read timeout on its outgoing sockets. Incoming timeout behavior must not be assumed equivalent without further review.
@@ -112,15 +112,19 @@ The complete `mvn clean verify` was reported successful by M5 following implemen
 
 **IMPLEMENTED by M2:** `TYPE` = 1 byte, `LENGTH` = 4-byte signed big-endian integer, `PAYLOAD` = exactly `LENGTH` raw bytes. Valid frame payload length: `0..1,048,576` bytes. Codes: `TRANSFER_OFFER=1`, `TRANSFER_ACCEPT=2`, `TRANSFER_REJECT=3`, `FILE_CHUNK=4`, `TRANSFER_COMPLETE=5`, `TRANSFER_ACK=6`, `TRANSFER_ERROR=7`. `MessageCodec` validates framing only. `PeerConnection.send` serializes writes; `receive` permits one reader at a time and wraps I/O errors in `NetworkException`.
 
-**PROPOSED with M2:** `DataOutputStream` / `DataInputStream` for **application payloads**, UUID as two big-endian longs, UTF-8 with explicit byte length (not Java's modified UTF-8 `writeUTF()`), chunk data 64 KiB, transfer-id in every message. The exact draft is in `docs/protocol.md` §8–§12. **No payload serialization class has been implemented in the archive.**
+**PROPOSED with M2:** `DataOutputStream` / `DataInputStream` for **application payloads**, UUID as two big-endian longs, UTF-8 with explicit byte length (not Java's modified UTF-8 `writeUTF()`), chunk data 64 KiB, transfer-id in every message. The layouts are in `docs/protocol.md` §§4–7. Payload serialization by M2 remains pending.
 
-**OPEN / blocking wire compatibility:** Final ACK strategy (per-chunk vs final), SHA-256 file digest placement and authenticity, error and rejection codes, whether chunks contain plaintext or ciphertext and how nonce/AAD/tags travel, authentication and key establishment, retransmission and resume behavior. None of these can be inferred from the framing class.
+**AGREED in #63 for v1:** M2, M3, M4 and M7 confirmed the signed offer and the 40-byte authenticated final ACK of #39. M2 and M7 agreed on the reject and error codes. There is no resume after a disconnect and no whole-file digest. The replay cache is kept in memory only, so it is lost on restart.
+
+**PENDING:** merge #39, publish the M2 codecs, and fix the read timeout in the middle of a frame before merging #64.
 
 ## 6. File name and file write safety — IMPLEMENTED/INTEGRATION REQUIRED
 
 **IMPLEMENTED:** `SafeFileName.validate` normalizes to NFC and rejects null/empty names, names over 255 UTF-8 bytes, traversal or separators, control and bidirectional-control characters, forbidden Windows characters and Windows device names including superscript variants. `resolveInside` chooses a lexical child of the user-selected destination directory, includes collision suffixes (with UTF-8-aware stem shortening), and counts dangling symlinks as occupied (`NOFOLLOW_LINKS`). A user-selected directory symlink may be followed deliberately.
 
-**NOT IMPLEMENTED:** The receiver must still reserve/create the target without overwriting an existing entry (for example `CREATE_NEW` for a staging file and no replacement for the final destination), defend against selection-vs-creation races, reject unsafe inbound metadata before writing, and securely clean up partial transfers. A safe *path suggestion* does not itself guarantee a safe *write*. Target-directory changes and cross-filesystem rename behavior require integration tests.
+**IMPLEMENTED:** `IncomingTransfer` consumes consecutive plaintext chunk indices starting at zero. `IncomingFileWriter` stages those bytes in the destination directory and checks the total before creating the final hard link. The hard link claims the final name without replacing an existing entry and requires filesystem support. Since #53 the writer tries the next validated candidate on collision and removes the temporary link at publication, with a cleanup retry on close. See #34, #35, and #36 for the original local receive path.
+
+**OPEN:** The network-to-disk pipeline still needs authenticated inbound metadata and chunks, and end-to-end coverage of authenticated sessions, concurrent receives, and the final confirmation to the sender.
 
 **OPEN:** Windows long absolute paths beyond the filename component are handled by OS/JVM I/O outcomes; the 255-byte name limit is not a global path-length guarantee.
 
@@ -134,11 +138,15 @@ The complete `mvn clean verify` was reported successful by M5 following implemen
 
 ## 8. Callbacks, threading and error boundaries — OPEN policy
 
-**IMPLEMENTED interfaces:** `TransferListener.onStatusChanged(Transfer)`, `.onProgress(Transfer)`, `.onError(Transfer, String)`; `TransferService` declares `sendFile(Path,String)`, `acceptTransfer(UUID,Path)`, `rejectTransfer(UUID)`, `cancelTransfer(UUID)`, `addListener`, `removeListener`. There is no implementation yet.
+**IMPLEMENTED interfaces:** `TransferListener.onStatusChanged(Transfer)`, `.onProgress(Transfer)`, `.onError(Transfer, String)`; `TransferService` declares `sendFile(Path,String)`, `acceptTransfer(UUID,Path)`, `rejectTransfer(UUID)`, `cancelTransfer(UUID)`, `addListener`, `removeListener`.
 
-**PROPOSED:** Store active transfers keyed by UUID; dispatch callbacks without holding internal state locks; contain listener exceptions (one faulty UI listener must not break other listeners or network processing); define callback ordering and thread identity; UI marshals display changes onto JavaFX Application Thread with `Platform.runLater(...)`. Do not call JavaFX APIs from the network thread. Define terminal cleanup and a policy for unknown UUIDs and duplicate offers.
+**IMPLEMENTED in #61:** `TransferServiceImpl` keeps active transfers by UUID and refuses a duplicate offer. Listeners receive frozen `Transfer` copies, in order, on one thread owned by the service, outside its locks. An exception in one listener does not affect the others. Unknown or finished transfers raise `TransferException`. `close()` fails unfinished transfers and waits up to 5 seconds for the last events. The application stops in this order: `NetworkService.stop()`, `TransferServiceImpl.close()`, then the database (#58).
 
-**OPEN:** Synchronous/asynchronous `sendFile` semantics; connection ownership and close policy; cancel/error propagation; retries/timeouts; progress definition (plaintext bytes, not framed/ciphertext bytes); concurrency/resource quotas; persistence failure policy.
+**PROPOSED:** UI marshals display changes onto JavaFX Application Thread with `Platform.runLater(...)`. Do not call JavaFX APIs from the network thread or the listener thread.
+
+**IN REVIEW in #64 and #65:** connection ownership and close policy, cancel and error propagation, timeouts, and an asynchronous `sendFile(Path, long)`. M6 still has to confirm this signature in #57.
+
+**OPEN:** concurrency/resource quotas; persistence failure policy.
 
 ## 9. Testing and CI — IMPLEMENTED baseline, not a fresh test run
 
