@@ -14,6 +14,7 @@ import java.time.Duration;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -36,6 +37,8 @@ public final class IncomingConnectionHandler {
 
     /** How long an offer may wait for the user. */
     static final Duration DECISION_TIMEOUT = Duration.ofMinutes(5);
+    /** How long the peer may take to send the offer, and then each chunk. */
+    static final Duration STALL_TIMEOUT = Duration.ofMinutes(1);
     /** How long the peer has to read the last message and close, before we close. */
     private static final Duration LINGER = Duration.ofSeconds(2);
 
@@ -43,20 +46,23 @@ public final class IncomingConnectionHandler {
     private final IncomingOfferVerifier verifier;
     private final ReceivePayloadCodec codec;
     private final Duration decisionTimeout;
+    private final Duration stallTimeout;
     private final Set<Connection> connections = ConcurrentHashMap.newKeySet();
     private volatile boolean closed;
 
     public IncomingConnectionHandler(TransferServiceImpl service, IncomingOfferVerifier verifier,
                                      ReceivePayloadCodec codec) {
-        this(service, verifier, codec, DECISION_TIMEOUT);
+        this(service, verifier, codec, DECISION_TIMEOUT, STALL_TIMEOUT);
     }
 
     IncomingConnectionHandler(TransferServiceImpl service, IncomingOfferVerifier verifier,
-                              ReceivePayloadCodec codec, Duration decisionTimeout) {
+                              ReceivePayloadCodec codec, Duration decisionTimeout,
+                              Duration stallTimeout) {
         this.service = Objects.requireNonNull(service, "service");
         this.verifier = Objects.requireNonNull(verifier, "verifier");
         this.codec = Objects.requireNonNull(codec, "codec");
         this.decisionTimeout = Objects.requireNonNull(decisionTimeout, "decisionTimeout");
+        this.stallTimeout = Objects.requireNonNull(stallTimeout, "stallTimeout");
         service.onClose(this::closeConnections);
     }
 
@@ -116,7 +122,9 @@ public final class IncomingConnectionHandler {
         });
         private final CountDownLatch readerDone = new CountDownLatch(1);
         private volatile UUID transferId;
+        private volatile boolean waitingForUser;
         private volatile boolean accepted;
+        private volatile long lastProgress = System.nanoTime();
         private boolean ending;
 
         private Connection(PeerConnection peer) {
@@ -125,6 +133,7 @@ public final class IncomingConnectionHandler {
 
         private void run() {
             try {
+                endIfStalled();
                 receiveTransfer();
                 discardUntilClosed();
             } catch (RuntimeException e) {
@@ -156,6 +165,8 @@ public final class IncomingConnectionHandler {
                 Transfer transfer = Transfer.incoming(transferId, offer.header().fileName(),
                         offer.header().fileSize(), offer.contactId());
                 transfer.moveTo(TransferStatus.AWAITING_ACCEPT);
+                markProgress();
+                waitingForUser = true;
                 service.registerOffer(transfer, this);
                 receiveFile(offer);
             } catch (CryptoException | TransferException e) {
@@ -170,12 +181,12 @@ public final class IncomingConnectionHandler {
                 int nextChunk = 0;
                 while (true) {
                     Message message = nextMessage();
+                    if (isEnding()) {
+                        return;
+                    }
                     if (message == null) {
                         finish(null, null);
                         failTransfer("The connection was lost");
-                        return;
-                    }
-                    if (isEnding()) {
                         return;
                     }
                     if (message.getType() == MessageType.TRANSFER_ERROR) {
@@ -197,9 +208,12 @@ public final class IncomingConnectionHandler {
                     }
                 }
             } catch (NetworkException e) {
-                LOGGER.log(Level.FINE, "Connection lost during a transfer", e);
-                finish(null, null);
-                failTransfer("The connection was lost");
+                // If the connection is ending, whoever closed it also ends the transfer.
+                if (!isEnding()) {
+                    LOGGER.log(Level.FINE, "Connection lost during a transfer", e);
+                    finish(null, null);
+                    failTransfer("The connection was lost");
+                }
             } catch (IOException | ProtocolException e) {
                 stop(ReceivePayloadCodec.ERROR_INVALID_MESSAGE, "Invalid message", e);
             } catch (CryptoException e) {
@@ -219,6 +233,7 @@ public final class IncomingConnectionHandler {
             }
             service.receiveChunk(transferId, chunk.index(),
                     offer.decrypt(chunk.index(), chunk.encrypted()));
+            markProgress();
         }
 
         private void completeTransfer(VerifiedOffer offer) {
@@ -247,28 +262,44 @@ public final class IncomingConnectionHandler {
             }
         }
 
-        /**
-         * Reads the next message. The socket timeout is normal while the user decides. It is
-         * also allowed once just after acceptance, since that wait began before the decision.
-         */
+        /** Reads the next message. A socket timeout is normal here: endIfStalled() sets the limit. */
         private Message nextMessage() throws NetworkException {
-            boolean waitedForDecision = !accepted;
-            long deadline = System.nanoTime() + decisionTimeout.toNanos();
             while (true) {
                 try {
                     return peer.receive();
                 } catch (NetworkException e) {
                     boolean timedOut = e.getCause() instanceof SocketTimeoutException;
-                    if (!timedOut || !waitedForDecision || isEnding()) {
-                        throw e;
-                    }
-                    if (accepted) {
-                        waitedForDecision = false;
-                    } else if (System.nanoTime() - deadline > 0) {
+                    if (!timedOut || isEnding()) {
                         throw e;
                     }
                 }
             }
+        }
+
+        /**
+         * Closes the connection when it made no progress for too long, and fails its transfer.
+         * It does not depend on the reader, which a message that arrives very slowly can block.
+         */
+        private void endIfStalled() {
+            if (isEnding()) {
+                return;
+            }
+            Duration limit = waitingForUser ? decisionTimeout : stallTimeout;
+            long left = limit.toNanos() - (System.nanoTime() - lastProgress);
+            if (left <= 0) {
+                finish(null, null);
+                failTransfer(waitingForUser
+                        ? "The offer was not answered in time" : "The sender stopped sending");
+                return;
+            }
+            // The limit changes with each step, so never sleep longer than the shortest one.
+            long shortest = Math.min(stallTimeout.toNanos(), decisionTimeout.toNanos());
+            CompletableFuture.delayedExecutor(Math.min(left, shortest), TimeUnit.NANOSECONDS)
+                    .execute(this::endIfStalled);
+        }
+
+        private void markProgress() {
+            lastProgress = System.nanoTime();
         }
 
         private void requireThisTransfer(UUID id) throws ProtocolException {
@@ -300,6 +331,8 @@ public final class IncomingConnectionHandler {
         @Override
         public synchronized void accepted() {
             if (!ending) {
+                markProgress();
+                waitingForUser = false;
                 accepted = true;
                 byte[] payload = codec.encodeAccept(transferId);
                 writer.execute(() -> send(MessageType.TRANSFER_ACCEPT, payload));

@@ -27,6 +27,7 @@ import com.encryptedlan.transfer.protocol.FinalAckAuthenticator;
 import com.encryptedlan.transfer.protocol.TransferHeader;
 import com.encryptedlan.transfer.protocol.TransferHeaderAuthenticator;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.lang.reflect.Proxy;
 import java.net.InetAddress;
 import java.net.ServerSocket;
@@ -103,7 +104,8 @@ class IncomingConnectionHandlerTest {
             public void onError(Transfer transfer, String message) {
             }
         });
-        handler = newHandler(service, IncomingConnectionHandler.DECISION_TIMEOUT);
+        handler = newHandler(service, IncomingConnectionHandler.DECISION_TIMEOUT,
+                IncomingConnectionHandler.STALL_TIMEOUT);
         receiverNetwork.startListening(0, handler::handle);
         port = receiverNetwork.getListeningPort();
     }
@@ -336,7 +338,9 @@ class IncomingConnectionHandlerTest {
 
     @Test
     void failsWhenSenderStopsSendingAfterAcceptance() throws Exception {
-        try (Sender peer = new Sender(10, sender, connectTo(handler, 100))) {
+        IncomingConnectionHandler impatient =
+                newHandler(service, Duration.ofSeconds(20), Duration.ofMillis(300));
+        try (Sender peer = new Sender(10, sender, connectTo(impatient, 100))) {
             peer.acceptInto(folder);
             awaitStatus(TransferStatus.FAILED);
         }
@@ -344,8 +348,66 @@ class IncomingConnectionHandlerTest {
     }
 
     @Test
+    void failsWhenAChunkArrivesTooSlowly() throws Exception {
+        IncomingConnectionHandler impatient =
+                newHandler(service, Duration.ofSeconds(20), Duration.ofMillis(400));
+        try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+             Socket client = new Socket(server.getInetAddress(), server.getLocalPort())) {
+            Socket accepted = server.accept();
+            accepted.setSoTimeout(100);
+            impatient.handle(new PeerConnection(accepted));
+            Sender peer = new Sender(10, sender, new PeerConnection(client));
+            peer.acceptInto(folder);
+
+            // One byte before each read timeout, so no read ever times out.
+            Thread slowChunk = new Thread(() -> sendSlowly(client, MessageType.FILE_CHUNK));
+            slowChunk.start();
+            awaitStatus(TransferStatus.FAILED);
+            assertTrue(slowChunk.isAlive(), "The transfer only ended with the slow message");
+            slowChunk.join();
+        }
+        assertOnlyFiles(0);
+    }
+
+    @Test
+    void closesConnectionWhenTheOfferArrivesTooSlowly() throws Exception {
+        IncomingConnectionHandler impatient =
+                newHandler(service, Duration.ofSeconds(20), Duration.ofMillis(400));
+        try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+             Socket client = new Socket(server.getInetAddress(), server.getLocalPort())) {
+            Socket accepted = server.accept();
+            accepted.setSoTimeout(100);
+            impatient.handle(new PeerConnection(accepted));
+            Thread slowOffer = new Thread(() -> sendSlowly(client, MessageType.TRANSFER_OFFER));
+            slowOffer.start();
+            waitUntil(() -> impatient.openConnections() == 0);
+            assertTrue(slowOffer.isAlive(), "The connection only closed with the slow message");
+            slowOffer.join();
+        }
+        assertTrue(events.isEmpty());
+    }
+
+    /** Sends the start of a long frame, one byte at a time, for at most five seconds. */
+    private static void sendSlowly(Socket socket, MessageType type) {
+        try {
+            OutputStream output = socket.getOutputStream();
+            output.write(type.getCode());
+            output.write(new byte[] {0, 0, 4, 0});
+            for (int i = 0; i < 500; i++) {
+                output.write(0);
+                Thread.sleep(10);
+            }
+        } catch (IOException closed) {
+            // Expected: the receiver closed the connection.
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    @Test
     void failsWhenTheUserNeverDecides() throws Exception {
-        IncomingConnectionHandler impatient = newHandler(service, Duration.ofMillis(250));
+        IncomingConnectionHandler impatient =
+                newHandler(service, Duration.ofMillis(250), Duration.ofSeconds(20));
         try (Sender peer = new Sender(10, sender, connectTo(impatient, 100))) {
             peer.offerAndWait();
             awaitStatus(TransferStatus.FAILED);
@@ -353,11 +415,14 @@ class IncomingConnectionHandlerTest {
         }
     }
 
-    private static IncomingConnectionHandler newHandler(TransferServiceImpl service, Duration timeout) {
+    private static IncomingConnectionHandler newHandler(TransferServiceImpl service,
+                                                       Duration decisionTimeout,
+                                                       Duration stallTimeout) {
         IncomingOfferVerifier verifier = new IncomingOfferVerifier(contacts(), recipient,
                 new TransferReplayGuard(Clock.systemUTC(), Duration.ofMinutes(5), 100),
                 new CryptoServiceImpl());
-        return new IncomingConnectionHandler(service, verifier, new TestPayloadCodec(), timeout);
+        return new IncomingConnectionHandler(service, verifier, new TestPayloadCodec(),
+                decisionTimeout, stallTimeout);
     }
 
     /** Only the lookup used by the handler answers. The sender is the only contact. */

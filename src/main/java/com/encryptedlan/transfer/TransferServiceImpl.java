@@ -16,49 +16,35 @@ import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
-/**
- * Coordinates incoming and outgoing transfers and notifies listeners.
- *
- * <p>Once a transfer is registered, this service owns its state changes. Listeners receive
- * frozen copies, in order, on one thread owned by this service. A slow listener therefore
- * delays later events but never blocks the thread that moves the file.</p>
- *
- * <p>The application must call {@link #close()} when it stops, before it closes the
- * resources used by the listeners.</p>
- */
 public final class TransferServiceImpl implements TransferService, AutoCloseable {
 
     private static final Logger LOGGER = Logger.getLogger(TransferServiceImpl.class.getName());
     private static final long CLOSE_TIMEOUT_SECONDS = 5;
 
-    /**
-     * Tells the connection of a transfer about decisions and endings. Both methods run
-     * under the transfer lock, so they must return at once and must not call the service.
-     */
     interface TransferPeer {
-        /** The local user accepted an incoming offer. */
+        
         default void accepted() {
         }
 
         void ended(TransferStatus status, boolean serviceClosing);
     }
 
-    /** The connection of an outgoing transfer. */
+    
     interface OutgoingPeer extends TransferPeer {
-        /** Starts the work on another thread. Called once, after the registration. */
+        
         void start();
     }
 
-    /** Creates the connection of each outgoing transfer. */
+    
     interface FileSender {
-        /** Finds the contact, without any network access. */
+        
         OutgoingPeer prepare(Transfer transfer, long contactId);
     }
 
     private static final TransferPeer NO_PEER = (status, serviceClosing) -> {
     };
 
-    /** A registered transfer. Its monitor protects every state change. */
+    
     private static final class Entry {
         private final Transfer transfer;
         private final TransferPeer peer;
