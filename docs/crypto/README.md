@@ -149,9 +149,13 @@ résultat ne valide ni le futur codec M2, ni le wiring de l'application JavaFX.
 - Les opérations RSA, `Cipher`, `Signature` et `KeyStore` créent leurs objets
   localement. Les états mutables du rejeu et de l'ACK sont synchronisés ; cela
   ne dispense pas M7 de gérer la concurrence et la durée de vie des transferts.
-- L'inspection des imports de production Crypto n'a trouvé aucune dépendance
-  vers réseau, transfert, UI, contacts ou persistance. Le garde-fou automatique
-  global d'architecture prévu dans le plan reste à coordonner avec M5.
+- [CryptoArchitectureTest](../../src/test/java/com/encryptedlan/crypto/CryptoArchitectureTest.java)
+  vérifie automatiquement les imports des sources de production M3 et refuse
+  les modules réseau, transfert, contacts, UI, persistance et JavaFX. Il utilise
+  le parseur du JDK, sans nouvelle dépendance Maven : les exemples dans les
+  commentaires ou chaînes ne sont pas pris pour des imports. Ce contrôle porte
+  sur les déclarations d'import M3, pas sur toutes les références qualifiées ni
+  sur le graphe complet du projet ; le garde-fou global reste à coordonner avec M5.
 - L'inspection des classes de production M3 et des helpers de protocole n'a
   trouvé aucun affichage de clés, de passphrases ou de contenu clair.
 - **Point M4 à corriger** : `SessionKeyTest.testDifferentKeys` affiche encore
