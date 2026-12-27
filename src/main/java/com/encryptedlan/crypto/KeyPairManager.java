@@ -9,6 +9,7 @@ import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
 import java.security.NoSuchAlgorithmException;
 import java.security.PublicKey;
+import java.security.interfaces.RSAPublicKey;
 import java.util.Base64;
 import java.util.Arrays;
 import java.util.Enumeration;
@@ -50,27 +51,41 @@ public final class KeyPairManager {
             throw new CryptoException("RSA is unavailable.", e);
         }
     }
+    /**
+     * Exports an RSA-3072 public key as Base64 X.509 SubjectPublicKeyInfo.
+     * Unsupported local keys or non-exportable encodings are configuration
+     * errors, reported before savePublicKey creates a destination file.
+     */
     public String exportPublicKey(PublicKey publicKey) {
-    Objects.requireNonNull(publicKey, "Public key must not be null.");
-
-    byte[] encodedKey = publicKey.getEncoded();
-
-    return Base64.getEncoder().encodeToString(encodedKey);
+        Objects.requireNonNull(publicKey, "Public key must not be null.");
+        requireRsa3072PublicKey(publicKey);
+        byte[] encodedKey = publicKey.getEncoded();
+        if (!"X.509".equalsIgnoreCase(publicKey.getFormat())
+                || encodedKey == null || encodedKey.length == 0) {
+            throw new IllegalArgumentException("Public key must support X.509 encoding.");
+        }
+        return Base64.getEncoder().encodeToString(encodedKey);
     }
-    
+
+    /** Rejects malformed input and keys outside the project's RSA-3072 profile. */
     public PublicKey importPublicKey(String base64) throws CryptoException {
-    Objects.requireNonNull(base64, "Public key text must not be null.");
+        Objects.requireNonNull(base64, "Public key text must not be null.");
+        try {
+            byte[] encodedKey = Base64.getDecoder().decode(base64);
+            X509EncodedKeySpec specification = new X509EncodedKeySpec(encodedKey);
+            PublicKey publicKey = KeyFactory.getInstance("RSA").generatePublic(specification);
+            requireRsa3072PublicKey(publicKey);
+            return publicKey;
+        } catch (IllegalArgumentException | GeneralSecurityException e) {
+            throw new CryptoException("Invalid RSA-3072 public key.", e);
+        }
+    }
 
-    try {
-        byte[] encodedKey = Base64.getDecoder().decode(base64);
-
-        X509EncodedKeySpec specification =
-                new X509EncodedKeySpec(encodedKey);
-
-        return KeyFactory.getInstance("RSA")
-                .generatePublic(specification);
-    } catch (IllegalArgumentException | GeneralSecurityException e) {
-        throw new CryptoException("Invalid RSA public key.", e);
+    private static void requireRsa3072PublicKey(PublicKey publicKey) {
+        if (!(publicKey instanceof RSAPublicKey rsa)
+                || !"RSA".equalsIgnoreCase(publicKey.getAlgorithm())
+                || rsa.getModulus().bitLength() != 3072) {
+            throw new IllegalArgumentException("Public key must be RSA-3072.");
         }
     }
     public void savePublicKey(PublicKey publicKey, Path destination)

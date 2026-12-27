@@ -13,7 +13,7 @@ import java.util.Arrays;
 import java.util.Objects;
 
 /**
- * Per-transfer ACK authenticator for the PROPOSED v1 contract, not a session manager.
+ * Per-transfer ACK authenticator for the approved v1 contract, not a session manager.
  * Keep exactly one instance per transfer and direction. The application owns its
  * lifetime and MUST use a fresh AES key for every transfer.
  * Receiver creation is permitted only for an already authenticated header.

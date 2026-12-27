@@ -10,7 +10,7 @@ import java.security.PublicKey;
 import java.security.interfaces.RSAPublicKey;
 import java.util.Objects;
 
-/** Authentication of the PROPOSED offer format; no socket reads or AES context registry. */
+/** Authentication of the approved v1 offer format; no socket reads or AES context registry. */
 public final class TransferHeaderAuthenticator {
     private TransferHeaderAuthenticator() { }
 

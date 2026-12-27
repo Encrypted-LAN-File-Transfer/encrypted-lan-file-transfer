@@ -12,8 +12,8 @@ import java.util.Objects;
 import java.util.UUID;
 
 /**
- * Immutable metadata for the proposed signed-offer v1 contract.
- * NOT an approved network format: see docs/integration/m3-crypto-contract-proposal.md.
+ * Immutable metadata for the signed-offer v1 byte contract approved in issue #63.
+ * See docs/integration/m3-crypto-contract-proposal.md for approvals and integration status.
  * Constructing or decoding this object does not authenticate it.
  */
 public final class TransferHeader {
@@ -100,8 +100,8 @@ public final class TransferHeader {
 
     /**
      * Returns a fresh array of the canonical bytes to sign, including the offer
-     * domain prefix and excluding the signature. This is the proposed format,
-     * not evidence of peer authentication or approval of the network contract.
+     * domain prefix and excluding the signature, using the approved v1 format.
+     * Obtaining these bytes is not evidence of peer authentication.
      */
     public byte[] toSignedBytes() {
         return TransferHeaderCodec.signingBytes(this);
