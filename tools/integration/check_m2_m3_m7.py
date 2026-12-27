@@ -16,7 +16,8 @@ ROOT = Path(__file__).resolve().parents[2]
 TESTS = (
     "IncomingConnectionHandlerTest,OutgoingFileSenderTest,TransferPayloadCodecTest,"
     "PeerConnectionTest,TransferHeaderTest,FinalAckAuthenticatorTest,"
-    "SignedTransferIntegrationTest,KeyPairManagerTest,IdentityCreationTest,CryptoArchitectureTest"
+    "SignedTransferIntegrationTest,KeyPairManagerTest,IdentityCreationTest,CryptoArchitectureTest,"
+    "IdentityRuntimeIntegrationTest,TransferHistoryIntegrationTest"
 )
 
 
@@ -121,7 +122,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--m2-ref", default="origin/feature/m2-framing-protocol")
     parser.add_argument("--m3-ref", default="HEAD")
-    parser.add_argument("--m7-ref", default="origin/feat/m7-send-file")
+    parser.add_argument("--m7-ref", default="origin/develop",
+                        help="M7 snapshot; defaults to merged develop including TransferRuntime")
     parser.add_argument("--allow-doc-conflicts", action="store_true",
                         help="Test code despite conflicts under docs/; report them without resolving them")
     arguments = parser.parse_args()

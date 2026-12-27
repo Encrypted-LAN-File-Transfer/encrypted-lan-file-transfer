@@ -175,6 +175,16 @@ en laissant les conflits sous `docs/` explicitement non résolus :
 python tools/integration/check_m2_m3_m7.py --allow-doc-conflicts
 ```
 
+La référence M7 par défaut est désormais `origin/develop`, qui contient
+`TransferRuntime` et les tests d'historique fusionnés. Le nouveau test
+`IdentityRuntimeIntegrationTest` y vérifie le parcours avec deux identités
+créées puis rechargées depuis leur PKCS12, deux clés `.pub` exportées/importées,
+les contacts SQLite, le transfert sur sockets locales et les deux historiques.
+Il simule la comparaison fiable des empreintes ; il ne valide ni l'interface
+JavaFX ni une comparaison d'identité réellement effectuée par un utilisateur.
+Les anciennes références restent sélectionnables, mais doivent contenir les
+classes nécessaires aux tests M3 choisis.
+
 Pour les anciennes suites, il remplace le codec provisoire par `TransferPayloadCodec`
 dans les **copies** des tests réseau M7. Si elles utilisent déjà le vrai codec,
 elles restent inchangées ; ce mode est enregistré comme `already-production`.
