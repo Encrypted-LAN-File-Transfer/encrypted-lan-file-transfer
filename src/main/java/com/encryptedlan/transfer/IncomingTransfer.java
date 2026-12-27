@@ -14,22 +14,35 @@ public final class IncomingTransfer implements AutoCloseable {
             throws IOException {
         this.transfer = Objects.requireNonNull(transfer, "transfer");
 
-        if (transfer.getDirection() != Direction.RECEIVE
-                || transfer.getStatus() != TransferStatus.AWAITING_ACCEPT
-                || transfer.getBytesDone() != 0) {
-            throw new IllegalArgumentException(
-                    "Expected a new incoming transfer awaiting acceptance");
+        requireAwaitingAcceptance();
+
+        IncomingFileWriter staged;
+        try {
+            staged = new IncomingFileWriter(
+                    destinationFolder, transfer.getFileName(), transfer.getTotalBytes());
+        } catch (IOException | SecurityException failure) {
+            synchronized (transfer) {
+                if (isAwaitingAcceptance()) {
+                    transfer.moveTo(TransferStatus.FAILED);
+                }
+            }
+            throw failure;
         }
 
         try {
-            writer = new IncomingFileWriter(
-                    destinationFolder, transfer.getFileName(), transfer.getTotalBytes());
-        } catch (IOException e) {
-            transfer.moveTo(TransferStatus.FAILED);
-            throw e;
+            synchronized (transfer) {
+                requireAwaitingAcceptance();
+                transfer.moveTo(TransferStatus.IN_PROGRESS);
+            }
+        } catch (RuntimeException failure) {
+            try {
+                staged.close();
+            } catch (IOException | SecurityException cleanupError) {
+                failure.addSuppressed(cleanupError);
+            }
+            throw failure;
         }
-
-        transfer.moveTo(TransferStatus.IN_PROGRESS);
+        writer = staged;
     }
 
     public synchronized void receiveChunk(int chunkIndex, byte[] chunk)
@@ -82,6 +95,19 @@ public final class IncomingTransfer implements AutoCloseable {
             transfer.moveTo(TransferStatus.FAILED);
         }
         writer.close();
+    }
+
+    private boolean isAwaitingAcceptance() {
+        Transfer.Snapshot snapshot = transfer.snapshot();
+        return transfer.getDirection() == Direction.RECEIVE
+                && snapshot.status() == TransferStatus.AWAITING_ACCEPT
+                && snapshot.bytesDone() == 0;
+    }
+
+    private void requireAwaitingAcceptance() {
+        if (!isAwaitingAcceptance()) {
+            throw new IllegalArgumentException("Expected a new incoming transfer awaiting acceptance");
+        }
     }
 
     private void requireInProgress() {

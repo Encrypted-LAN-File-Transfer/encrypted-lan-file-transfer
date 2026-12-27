@@ -64,6 +64,13 @@ public class Transfer {
     public TransferStatus getStatus() { return status; }
     public long getBytesDone() { return bytesDone; }
 
+    synchronized Snapshot snapshot() {
+        return new Snapshot(status, bytesDone, completedAt);
+    }
+
+    record Snapshot(TransferStatus status, long bytesDone, Instant completedAt) {
+    }
+
     public synchronized void moveTo(TransferStatus next) {
         if (next == null || !status.canMoveTo(next)) {
             throw new IllegalStateException(
