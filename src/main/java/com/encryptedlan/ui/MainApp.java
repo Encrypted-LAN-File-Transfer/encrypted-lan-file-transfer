@@ -207,10 +207,12 @@ public class MainApp extends Application {
     private TransferRecordRepository historyRepository;
     private TransferRuntime runtime;
     private Identity identity;
-    private Path identityPath;
     private Label identityStatusLabel;
     private Label identityFingerprintLabel;
     private Label identityPublicKeyLabel;
+    private Button createIdentityButton;
+    private Button loadIdentityButton;
+    private Button exportPublicKeyButton;
 
     private final ObservableList<TransferItem> transfers = FXCollections.observableArrayList(
             t -> new Observable[] { t.statusProperty() });
@@ -234,6 +236,7 @@ public class MainApp extends Application {
                     "Transfer error [" + transfer.getId() + "]: " + message);
 
             dispatchTransferSnapshot(transfer.uiSnapshot());
+            Platform.runLater(() -> showTransferError(transfer.getFileName(), message));
         }
     };
 
@@ -300,30 +303,51 @@ public class MainApp extends Application {
         }
     }
 
-    private void startTransferRuntime(Identity loadedIdentity)
-            throws NetworkException {
-
-        if (runtime != null) {
-            runtime.close();
-            runtime = null;
-            transferService = null;
-        }
-
-        TransferHistoryListener historyListener = new TransferHistoryListener(historyRepository);
-
-        runtime = TransferRuntime.start(
-                config.getNetworkPort(),
-                loadedIdentity,
-                contactService,
-                new NetworkServiceImp(),
-                new TransferPayloadCodec(),
-                List.of(historyListener, transferUiListener));
-
+    private void startTransferRuntime(Identity loadedIdentity) {
+        TransferRuntime previous = runtime;
+        runtime = null;
         identity = loadedIdentity;
-        setTransferService(runtime.service());
+        setTransferService(null);
+        updateIdentityStatus();
+        updateRuntimeStatus();
 
-        LOGGER.info("Transfer runtime started on port "
-                + runtime.listeningPort());
+        int port = config.getNetworkPort();
+        TransferHistoryListener historyListener = new TransferHistoryListener(historyRepository);
+        Task<TransferRuntime> task = new Task<>() {
+            @Override
+            protected TransferRuntime call() throws NetworkException {
+                if (previous != null) {
+                    previous.close();
+                }
+                return TransferRuntime.start(
+                        port,
+                        loadedIdentity,
+                        contactService,
+                        new NetworkServiceImp(),
+                        new TransferPayloadCodec(),
+                        List.of(historyListener, transferUiListener));
+            }
+        };
+
+        task.setOnSucceeded(event -> {
+            runtime = task.getValue();
+            setTransferService(runtime.service());
+            updateRuntimeStatus();
+            setIdentityBusy(false);
+            LOGGER.info("Transfer runtime started on port " + port);
+        });
+
+        task.setOnFailed(event -> {
+            LOGGER.log(Level.WARNING, "Unable to start the transfer runtime.", task.getException());
+            setIdentityBusy(false);
+            showIdentityAlert(
+                    Alert.AlertType.ERROR,
+                    "Network not started",
+                    "The identity is loaded, but port " + port + " could not be opened.\n"
+                            + "Close the application that uses it, then load the identity again.");
+        });
+
+        startIdentityTask(task);
     }
 
     // ============================================================ application
@@ -528,7 +552,7 @@ public class MainApp extends Application {
         security.getStyleClass().add("security-box");
 
         lanServiceStatusLabel = lbl(
-                "Integration pending", "text-soft", "small");
+                "Runtime stopped", "text-soft", "small");
 
         security.getChildren().addAll(
                 lbl("LAN service", "card-title"),
@@ -537,7 +561,7 @@ public class MainApp extends Application {
         tcpStatusDot = new Circle(3, Color.web("#94a3b8"));
 
         tcpStatusLabel = lbl(
-                "TCP status unavailable", "text-soft", "tiny");
+                "TCP listener stopped", "text-soft", "tiny");
 
         HBox listener = new HBox(6, tcpStatusDot, tcpStatusLabel);
         listener.setAlignment(Pos.CENTER_LEFT);
@@ -644,7 +668,7 @@ public class MainApp extends Application {
     private Node buildSendScreen() {
         VBox box = new VBox(20);
         box.getChildren().add(header("Send Encrypted File", "F02 \u2022 F03", "indigo",
-                "Select a destination contact and file. LAN transmission is not yet available."));
+                "Select a destination contact and file, then send it over the LAN."));
 
         // Drop zone
         VBox drop = new VBox(8);
@@ -657,7 +681,7 @@ public class MainApp extends Application {
         dropIcon.setMaxSize(48, 48);
         dropTitle = lbl("Drag and drop file here, or click to browse disk", "text-slate");
         dropTitle.setStyle("-fx-font-size: 14px; -fx-font-weight: bold;");
-        dropSub = lbl("Select a local file to prepare a future transfer.", "text-soft",
+        dropSub = lbl("Select a local file to send.", "text-soft",
                 "small");
         dropSub.setWrapText(true);
         drop.getChildren().addAll(dropIcon, dropTitle, dropSub);
@@ -727,9 +751,10 @@ public class MainApp extends Application {
 
         VBox contactCard = card(lbl("Destination Contact (Peer)", "card-title"), contactCombo, recipientFp);
 
-        // Report integration status without claiming unverified security guarantees.
-        Label securityNote = lbl("Encrypted LAN transfers are not available yet. "
-                + "End-to-end security validation is pending.", "text-soft", "small");
+        Label securityNote = lbl("The file is encrypted with AES-256-GCM. "
+                + "Only the selected contact can decrypt it. "
+                + "Compare fingerprints with your contact before the first transfer.",
+                "text-soft", "small");
         securityNote.setWrapText(true);
         VBox securityCard = card(lbl("Transfer security", "card-title"), securityNote);
 
@@ -749,7 +774,7 @@ public class MainApp extends Application {
         sendButton.setOnAction(e -> startTransfer());
 
         sendServiceStatus = lbl(
-                "LAN transfer service not yet available",
+                "Create or load your identity in Settings first",
                 "muted",
                 "small");
 
@@ -791,7 +816,7 @@ public class MainApp extends Application {
             sendServiceStatus.setText(
                     available
                             ? "Transfer service connected"
-                            : "LAN transfer service not yet available");
+                            : "Create or load your identity in Settings first");
         };
 
         if (Platform.isFxApplicationThread()) {
@@ -831,7 +856,7 @@ public class MainApp extends Application {
         if (service == null) {
             showTransferStartError(
                     "Transfer service unavailable",
-                    "The LAN transfer service has not been integrated yet.");
+                    "Create or load your identity in Settings first.");
             return;
         }
 
@@ -900,6 +925,15 @@ public class MainApp extends Application {
         Thread thread = new Thread(task, "send-transfer-task");
         thread.setDaemon(true);
         thread.start();
+    }
+
+    private void showTransferError(String fileName, String message) {
+        Alert alert = new Alert(Alert.AlertType.ERROR);
+        alert.initOwner(stage);
+        alert.setTitle("Transfer Error");
+        alert.setHeaderText("Transfer failed: " + fileName);
+        alert.setContentText(message);
+        alert.show();
     }
 
     private void showTransferStartError(String header, String message) {
@@ -1045,7 +1079,7 @@ public class MainApp extends Application {
     // ======================================================= SCREEN: TRANSFERS
     private Node buildTransfersScreen() {
         VBox head = header("Active File Transfers", "F12 \u2022 F13 Concurrent", "emerald",
-                "Real transfer activity will appear after the LAN service is integrated.");
+                "Files you are sending and receiving.");
 
         TableView<TransferItem> table = new TableView<>(transfers);
         table.setColumnResizePolicy(TableView.CONSTRAINED_RESIZE_POLICY_ALL_COLUMNS);
@@ -1711,7 +1745,6 @@ public class MainApp extends Application {
         Label sectionTitle = lbl("LOCAL IDENTITY", "section-label");
 
         identityStatusLabel = lbl("Status: Not configured", "text-amber");
-        Label alias = lbl("Alias: Not loaded", "text-soft");
 
         identityFingerprintLabel = lbl(
                 "SHA-256 Fingerprint: Not available", "text-soft");
@@ -1720,124 +1753,203 @@ public class MainApp extends Application {
                 "Public Key: Not loaded", "text-soft");
 
         Label information = lbl(
-                "Load an existing PKCS12 identity file (.p12 or .pfx).",
+                "First launch: create an identity. Next launches: load the same file (.p12 or .pfx). "
+                        + "Give your contacts the exported public key (.pub), never the identity file.",
                 "text-soft");
         information.setWrapText(true);
 
-        Button loadButton = new Button("Load Identity");
-        loadButton.setOnAction(event -> loadIdentity());
+        createIdentityButton = new Button("Create Identity");
+        createIdentityButton.getStyleClass().addAll("btn", "btn-secondary");
+        createIdentityButton.setOnAction(event -> createIdentity());
+
+        loadIdentityButton = new Button("Load Identity");
+        loadIdentityButton.getStyleClass().addAll("btn", "btn-secondary");
+        loadIdentityButton.setOnAction(event -> loadIdentity());
+
+        exportPublicKeyButton = new Button("Export Public Key");
+        exportPublicKeyButton.getStyleClass().addAll("btn", "btn-secondary");
+        exportPublicKeyButton.setDisable(true);
+        exportPublicKeyButton.setOnAction(event -> exportPublicKey());
+
+        HBox identityActions = new HBox(
+                8, createIdentityButton, loadIdentityButton, exportPublicKeyButton);
 
         identityCard.getChildren().addAll(
                 sectionTitle,
                 identityStatusLabel,
-                alias,
                 identityFingerprintLabel,
                 identityPublicKeyLabel,
                 information,
-                loadButton);
+                identityActions);
 
         root.getChildren().addAll(title, subtitle, identityCard);
 
         return root;
     }
 
+    private void createIdentity() {
+        FileChooser chooser = new FileChooser();
+        chooser.setTitle("Create Identity File");
+        chooser.setInitialFileName("identity.p12");
+        chooser.getExtensionFilters().add(
+                new FileChooser.ExtensionFilter("PKCS12 Identity (*.p12)", "*.p12"));
+
+        File file = chooser.showSaveDialog(stage);
+        if (file == null) {
+            return;
+        }
+        if (file.exists()) {
+            showIdentityAlert(
+                    Alert.AlertType.ERROR,
+                    "File already exists",
+                    "An existing identity is never replaced. Choose another file name.");
+            return;
+        }
+
+        String message = identity == null
+                ? "Choose a password. It cannot be recovered."
+                : "Your contacts will have to import your new public key. "
+                        + "Choose a password. It cannot be recovered.";
+        askPassphrase("Create Identity", message, true)
+                .ifPresent(passphrase -> openIdentity(file.toPath(), passphrase, true));
+    }
+
     private void loadIdentity() {
-
-        FileChooser fileChooser = new FileChooser();
-        fileChooser.setTitle("Select Identity File");
-
-        fileChooser.getExtensionFilters().add(
+        FileChooser chooser = new FileChooser();
+        chooser.setTitle("Select Identity File");
+        chooser.getExtensionFilters().add(
                 new FileChooser.ExtensionFilter(
                         "PKCS12 Identity (*.p12, *.pfx)",
                         "*.p12", "*.pfx"));
 
-        java.io.File selectedFile = fileChooser.showOpenDialog(null);
-
-        if (selectedFile == null) {
+        File file = chooser.showOpenDialog(stage);
+        if (file == null) {
             return;
         }
+        askPassphrase("Load Identity", "Enter the identity password.", false)
+                .ifPresent(passphrase -> openIdentity(file.toPath(), passphrase, false));
+    }
 
-        PasswordField passwordField = new PasswordField();
-        passwordField.setPromptText("Identity password");
+    private Optional<char[]> askPassphrase(String title, String message, boolean confirm) {
+        PasswordField password = new PasswordField();
+        password.setPromptText("Password");
+        PasswordField confirmation = new PasswordField();
+        confirmation.setPromptText("Confirm password");
 
-        VBox content = new VBox(10);
-        content.getChildren().addAll(
-                new Label("Enter the identity password:"),
-                passwordField);
+        Label note = new Label(message);
+        note.setWrapText(true);
+        note.setMaxWidth(360);
+        VBox content = new VBox(10, note, password);
+        if (confirm) {
+            content.getChildren().add(confirmation);
+        }
 
         Dialog<ButtonType> dialog = new Dialog<>();
-        dialog.setTitle("Unlock Identity");
-        dialog.setHeaderText("Identity authentication");
+        dialog.initOwner(stage);
+        dialog.setTitle(title);
+        dialog.setHeaderText(title);
         dialog.getDialogPane().setContent(content);
+        dialog.getDialogPane().getButtonTypes().addAll(ButtonType.OK, ButtonType.CANCEL);
+        Node ok = dialog.getDialogPane().lookupButton(ButtonType.OK);
+        ok.disableProperty().bind(Bindings.createBooleanBinding(
+                () -> password.getText().isEmpty()
+                        || confirm && !password.getText().equals(confirmation.getText()),
+                password.textProperty(), confirmation.textProperty()));
+        dialog.setOnShown(event -> password.requestFocus());
 
-        ButtonType loadButton = new ButtonType(
-                "Load", ButtonBar.ButtonData.OK_DONE);
-
-        dialog.getDialogPane().getButtonTypes().addAll(
-                loadButton,
-                ButtonType.CANCEL);
-
-        Optional<ButtonType> result = dialog.showAndWait();
-
-        if (result.isEmpty() || result.get() != loadButton) {
-            passwordField.clear();
-            return;
+        boolean accepted = dialog.showAndWait().filter(ButtonType.OK::equals).isPresent();
+        char[] passphrase = password.getText().toCharArray();
+        password.clear();
+        confirmation.clear();
+        if (!accepted) {
+            Arrays.fill(passphrase, '\0');
+            return Optional.empty();
         }
+        return Optional.of(passphrase);
+    }
 
-        char[] passphrase = passwordField.getText().toCharArray();
-        passwordField.clear();
-
-        try {
-            if (passphrase.length == 0) {
-                throw new IllegalArgumentException(
-                        "Password must not be empty.");
+    private void openIdentity(Path file, char[] passphrase, boolean create) {
+        Task<Identity> task = new Task<>() {
+            @Override
+            protected Identity call() throws CryptoException {
+                try {
+                    KeyPairManager manager = new KeyPairManager();
+                    return create
+                            ? manager.createIdentity(file, passphrase)
+                            : manager.loadIdentity(file, passphrase);
+                } finally {
+                    Arrays.fill(passphrase, '\0');
+                }
             }
+        };
 
-            KeyPairManager keyPairManager = new KeyPairManager();
-
-            Identity loadedIdentity = keyPairManager.loadIdentity(
-                    selectedFile.toPath(),
-                    passphrase);
-
-            // Start the network runtime with the loaded identity.
-            startTransferRuntime(loadedIdentity);
-
-            updateRuntimeStatus();
-
-            // Save the selected file path after successful startup.
-            identityPath = selectedFile.toPath();
-
-            // Update the Settings screen.
-            identityStatusLabel.setText("Status: Configured");
-            identityStatusLabel.getStyleClass().setAll(
-                    "label", "text-emerald");
-
-            identityFingerprintLabel.setText(
-                    "SHA-256 Fingerprint: " + loadedIdentity.fingerprint());
-
-            identityPublicKeyLabel.setText(
-                    "Public Key: " + loadedIdentity.publicKey().getAlgorithm()
-                            + " / RSA-3072");
-
-            showIdentityAlert(
-                    Alert.AlertType.INFORMATION,
-                    "Identity loaded",
-                    "Identity loaded successfully.\n"
-                            + "Transfer runtime started on port "
-                            + runtime.listeningPort());
-
-        } catch (CryptoException | NetworkException
-                | IllegalArgumentException e) {
-
+        task.setOnSucceeded(event -> startTransferRuntime(task.getValue()));
+        task.setOnFailed(event -> {
+            LOGGER.log(Level.WARNING, "Unable to open the identity.", task.getException());
+            setIdentityBusy(false);
             showIdentityAlert(
                     Alert.AlertType.ERROR,
-                    "Identity loading failed",
-                    e.getMessage());
+                    create ? "Identity not created" : "Identity not loaded",
+                    task.getException().getMessage());
+        });
 
-        } finally {
-            Arrays.fill(passphrase, '\0');
-            passwordField.clear();
+        setIdentityBusy(true);
+        startIdentityTask(task);
+    }
+
+    private void exportPublicKey() {
+        FileChooser chooser = new FileChooser();
+        chooser.setTitle("Export Public Key");
+        chooser.setInitialFileName("my-public-key.pub");
+        chooser.getExtensionFilters().add(
+                new FileChooser.ExtensionFilter("Public Key (*.pub)", "*.pub"));
+
+        File file = chooser.showSaveDialog(stage);
+        if (file != null) {
+            exportPublicKey(file.toPath());
         }
+    }
+
+    private void exportPublicKey(Path file) {
+        if (file.toFile().exists()) {
+            showIdentityAlert(
+                    Alert.AlertType.ERROR,
+                    "File already exists",
+                    "Choose another file name.");
+            return;
+        }
+        try {
+            new KeyPairManager().savePublicKey(identity.publicKey(), file);
+            showIdentityAlert(
+                    Alert.AlertType.INFORMATION,
+                    "Public key exported",
+                    "Send this file to your contact:\n" + file);
+        } catch (CryptoException e) {
+            LOGGER.log(Level.WARNING, "Unable to export the public key.", e);
+            showIdentityAlert(
+                    Alert.AlertType.ERROR,
+                    "Public key not exported",
+                    e.getMessage());
+        }
+    }
+
+    private void updateIdentityStatus() {
+        identityStatusLabel.setText("Status: Configured");
+        identityStatusLabel.getStyleClass().setAll("label", "text-emerald");
+        identityFingerprintLabel.setText("SHA-256 Fingerprint: " + identity.fingerprint());
+        identityPublicKeyLabel.setText("Public Key: RSA-3072");
+    }
+
+    private void setIdentityBusy(boolean busy) {
+        createIdentityButton.setDisable(busy);
+        loadIdentityButton.setDisable(busy);
+        exportPublicKeyButton.setDisable(busy || identity == null);
+    }
+
+    private static void startIdentityTask(Task<?> task) {
+        Thread thread = new Thread(task, "identity-task");
+        thread.setDaemon(true);
+        thread.start();
     }
 
     private void showIdentityAlert(
