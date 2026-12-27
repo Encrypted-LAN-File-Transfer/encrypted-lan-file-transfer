@@ -224,6 +224,11 @@ l'essai de l'application JavaFX entre deux ordinateurs.
 
 ## 5. Revue M3 et points restant à coordonner
 
+La [procédure sur deux ordinateurs](../testing/m3-two-computer-check.md) décrit
+le parcours d'acceptation et les preuves à relever après les corrections UI de
+#72. Elle est préparée, pas déclarée réussie : les vérifications automatisées
+actuelles utilisent des sockets locales sur une seule machine.
+
 - Les opérations RSA, `Cipher`, `Signature` et `KeyStore` créent leurs objets
   localement. Les états mutables du rejeu et de l'ACK sont synchronisés ; cela
   ne dispense pas M7 de gérer la concurrence et la durée de vie des transferts.
