@@ -101,7 +101,17 @@ All fields are in the exact listed order, with **no padding, trailing optional f
 
 ## 6. Initial business-payload proposal — superseded for implemented message types by §12
 
-This table is a **candidate specification** based on the M2/M7 team messages; its fields are not implemented or approved.
+This table records the initial business-payload proposal and its historical design
+decisions. For `TRANSFER_ACCEPT`, `TRANSFER_REJECT`, `FILE_CHUNK`,
+`TRANSFER_COMPLETE` and `TRANSFER_ERROR`, the implemented wire formats in §12
+supersede the corresponding candidate rows below.
+
+
+The remaining fields and formats, particularly `TRANSFER_OFFER` and
+`TRANSFER_ACK`, are proposals or open decisions and must not be treated as
+implemented M2 contracts. Their final wire formats belong to the relevant
+M3/M4 agreements.
+
 
 | Type | Fields in wire order | Minimum bytes before variable fields | Validation / outstanding issue |
 |---|---|---:|---|
@@ -113,7 +123,9 @@ This table is a **candidate specification** based on the M2/M7 team messages; it
 | `TRANSFER_ACK` | **Option A:** `UUID transferId`; **Option B:** UUID + `int32 chunkIndex` | 16 or 20 | **OPEN — one format must be selected before implementation** |
 | `TRANSFER_ERROR` | `UUID transferId`, `int32 errorCode`, `utf8 message` | 24 + message bytes | Code registry, max message bytes, disclosure/privacy **OPEN** |
 
+
 For a `utf8` field, a zero-byte string is permitted by the primitive encoding but **invalid for `fileName`**. UTF-8 payload length checking must happen **before allocating an attacker-controlled byte array**. Apply an explicit limit (255 bytes for fileName; separate proposed upper bound for error text, pending approval).
+
 
 ### 6.1 Payload sizes — PROPOSED example, no encryption assumed
 
