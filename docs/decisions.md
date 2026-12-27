@@ -1,10 +1,10 @@
 # Architecture decisions — Encrypted LAN File Transfer
 
-**Scope:** integrated architecture (M1 Network, M2 Framing, Crypto, M5 Contacts/Persistence, M7 Transfer, UI)  
-**Review baseline:** uploaded `encrypted-lan-file-transfer-develop (4).zip`, inspected 2026-11-20  
-**Status:** **DRAFT FOR TEAM REVIEW — not an approved specification**  
-**M5 update:** `feature/transfer-record`, 2026-11-26; timestamp lifecycle agreed with M7 and local Maven verification reported successful; code review and merge pending.  
-**Owners for review:** M1 / M2 / Crypto / M5 / M7 / UI  
+**Scope:** integrated architecture (M1 Network, M2 Framing, Crypto, M5 Contacts/Persistence, M7 Transfer, UI)
+**Review baseline:** `Projet_JAVA_M5-EX03.zip` (develop snapshot supplied for M5-EX03); earlier cross-module decisions retained.
+**Status:** **DRAFT FOR TEAM REVIEW — not an approved specification**
+**M5 update:** 2026-12-02; timestamp model and history repository present in the baseline. Subsequent M5 draft PRs are tracked separately below.
+**Owners for review:** M1 / M2 / Crypto / M5 / M7 / UI
 **Related:** `docs/protocol.md`, `docs/database/data-dictionary.md`, `src/main/resources/schema.sql`
 
 > **Reading convention:** **IMPLEMENTED** means verified in the review baseline or explicitly updated for the M5 branch above; **PROPOSED** is an integration decision not yet merged; **OPEN** must be agreed before interoperability. These are not interchangeable. This document replaces the outdated claim of “18 tests” and the module-only scope of the previous document. It does **not** claim team approval.
@@ -17,8 +17,8 @@
 | M2 framing | `Message`, `MessageType`, `MessageCodec`; see `protocol.md` | Encode/decode TYPE/LENGTH/PAYLOAD; payload bytes remain opaque. |
 | Crypto | `KeyPairManager`, `Fingerprint`, `SessionKey`, `AesGcmChunkCipher` | Crypto primitives exist; **peer authentication, key exchange, nonce derivation and secure session integration are not established by these classes**. |
 | M5 contacts | `Contact`, `ContactService`, `ContactServiceImpl`, `ContactRepository` | Contact identity and address book. |
-| M5 persistence | `Database`, `schema.sql`, `ContactRepository`, `TransferRecord`, `TransferRecordRepository` | SQLite initialization, contacts persistence, transfer history storage and retention after contact deletion. Automatic history insertion is planned for M5-18. |
-| M7 transfer | `Transfer`, `TransferStatus`, `SafeFileName`, `TransferException`, `TransferService` and `TransferListener` interfaces | Transfer state, file-name safety; **no `TransferServiceImpl`, file receiver/writer, payload codec or end-to-end pipeline**. |
+| M5 persistence | `Database`, `schema.sql`, `ContactRepository`, `TransferRecord`, `TransferRecordRepository` | SQLite initialization, contacts persistence, transfer history storage and retention after contact deletion. Automatic history insertion is developed on the M5-18 draft branch; runtime integration is pending. |
+| M7 transfer | `Transfer`, `TransferStatus`, `SafeFileName`, `IncomingTransfer`, `IncomingFileWriter`, `TransferException`, `TransferService`, `TransferServiceImpl` and `TransferListener` | Transfer state, safe file names, local reception and the service that coordinates it (#61). `sendFile` is not supported by this version of the service. Network reception (#64), sending (#65), the payload codecs and the `MainApp` wiring are pending. |
 | UI | `MainApp` | UI exists; transfer/contact demo data and simulated actions are present; not evidence of end-to-end integration. |
 
 **IMPLEMENTED:** The M1 connection limit is **10 connections total** (incoming + outgoing) per `NetworkServiceImp` instance, through a shared `ConnectionLimiter`. The configurable limiter default is also 10. An established connection is not the same as an active transfer; **no global maximum concurrent transfers is implemented**. M1 sets a 5,000 ms connect timeout and a 30,000 ms socket-read timeout on its outgoing sockets. Incoming timeout behavior must not be assumed equivalent without further review.
@@ -52,7 +52,7 @@
 
 ## 4. Timestamps and persistence — M5/M7 agreed contract
 
-**Status:** Timestamp lifecycle approved by M5 and M7, implemented and locally tested. Code review and merge pending.
+**Status:** Timestamp lifecycle agreed by M5 and M7, implemented in the baseline; local tests reported successful. Runtime integration remains pending.
 
 ### Timestamp semantics
 
@@ -104,7 +104,7 @@ The complete `mvn clean verify` was reported successful by M5 following implemen
 - Formal team approval of the timestamp serialization format.
 - Whether to enforce `completedAt >= startedAt`.
 - Compatibility with any previously persisted records using the former timestamp semantics.
-- Automatic persistence of terminal transfers during M5-18.
+- Runtime registration and integration testing of M5-18 terminal history persistence.
 
 **Decision reference:** M5/M7 GitHub issue concerning transfer timestamp alignment (M5-15 prerequisite).
 
@@ -112,15 +112,19 @@ The complete `mvn clean verify` was reported successful by M5 following implemen
 
 **IMPLEMENTED by M2:** `TYPE` = 1 byte, `LENGTH` = 4-byte signed big-endian integer, `PAYLOAD` = exactly `LENGTH` raw bytes. Valid frame payload length: `0..1,048,576` bytes. Codes: `TRANSFER_OFFER=1`, `TRANSFER_ACCEPT=2`, `TRANSFER_REJECT=3`, `FILE_CHUNK=4`, `TRANSFER_COMPLETE=5`, `TRANSFER_ACK=6`, `TRANSFER_ERROR=7`. `MessageCodec` validates framing only. `PeerConnection.send` serializes writes; `receive` permits one reader at a time and wraps I/O errors in `NetworkException`.
 
-**PROPOSED with M2:** `DataOutputStream` / `DataInputStream` for **application payloads**, UUID as two big-endian longs, UTF-8 with explicit byte length (not Java's modified UTF-8 `writeUTF()`), chunk data 64 KiB, transfer-id in every message. The exact draft is in `docs/protocol.md` §8–§12. **No payload serialization class has been implemented in the archive.**
+**PROPOSED with M2:** `DataOutputStream` / `DataInputStream` for **application payloads**, UUID as two big-endian longs, UTF-8 with explicit byte length (not Java's modified UTF-8 `writeUTF()`), chunk data 64 KiB, transfer-id in every message. The layouts are in `docs/protocol.md` §§4–7. Payload serialization by M2 remains pending.
 
-**OPEN / blocking wire compatibility:** Final ACK strategy (per-chunk vs final), SHA-256 file digest placement and authenticity, error and rejection codes, whether chunks contain plaintext or ciphertext and how nonce/AAD/tags travel, authentication and key establishment, retransmission and resume behavior. None of these can be inferred from the framing class.
+**AGREED in #63 for v1:** M2, M3, M4 and M7 confirmed the signed offer and the 40-byte authenticated final ACK of #39. M2 and M7 agreed on the reject and error codes. There is no resume after a disconnect and no whole-file digest. The replay cache is kept in memory only, so it is lost on restart.
+
+**PENDING:** merge #39, publish the M2 codecs, and fix the read timeout in the middle of a frame before merging #64.
 
 ## 6. File name and file write safety — IMPLEMENTED/INTEGRATION REQUIRED
 
 **IMPLEMENTED:** `SafeFileName.validate` normalizes to NFC and rejects null/empty names, names over 255 UTF-8 bytes, traversal or separators, control and bidirectional-control characters, forbidden Windows characters and Windows device names including superscript variants. `resolveInside` chooses a lexical child of the user-selected destination directory, includes collision suffixes (with UTF-8-aware stem shortening), and counts dangling symlinks as occupied (`NOFOLLOW_LINKS`). A user-selected directory symlink may be followed deliberately.
 
-**NOT IMPLEMENTED:** The receiver must still reserve/create the target without overwriting an existing entry (for example `CREATE_NEW` for a staging file and no replacement for the final destination), defend against selection-vs-creation races, reject unsafe inbound metadata before writing, and securely clean up partial transfers. A safe *path suggestion* does not itself guarantee a safe *write*. Target-directory changes and cross-filesystem rename behavior require integration tests.
+**IMPLEMENTED:** `IncomingTransfer` consumes consecutive plaintext chunk indices starting at zero. `IncomingFileWriter` stages those bytes in the destination directory and checks the total before creating the final hard link. The hard link claims the final name without replacing an existing entry and requires filesystem support. Since #53 the writer tries the next validated candidate on collision and removes the temporary link at publication, with a cleanup retry on close. See #34, #35, and #36 for the original local receive path.
+
+**OPEN:** The network-to-disk pipeline still needs authenticated inbound metadata and chunks, and end-to-end coverage of authenticated sessions, concurrent receives, and the final confirmation to the sender.
 
 **OPEN:** Windows long absolute paths beyond the filename component are handled by OS/JVM I/O outcomes; the 255-byte name limit is not a global path-length guarantee.
 
@@ -134,11 +138,15 @@ The complete `mvn clean verify` was reported successful by M5 following implemen
 
 ## 8. Callbacks, threading and error boundaries — OPEN policy
 
-**IMPLEMENTED interfaces:** `TransferListener.onStatusChanged(Transfer)`, `.onProgress(Transfer)`, `.onError(Transfer, String)`; `TransferService` declares `sendFile(Path,String)`, `acceptTransfer(UUID,Path)`, `rejectTransfer(UUID)`, `cancelTransfer(UUID)`, `addListener`, `removeListener`. There is no implementation yet.
+**IMPLEMENTED interfaces:** `TransferListener.onStatusChanged(Transfer)`, `.onProgress(Transfer)`, `.onError(Transfer, String)`; `TransferService` declares `sendFile(Path,String)`, `acceptTransfer(UUID,Path)`, `rejectTransfer(UUID)`, `cancelTransfer(UUID)`, `addListener`, `removeListener`.
 
-**PROPOSED:** Store active transfers keyed by UUID; dispatch callbacks without holding internal state locks; contain listener exceptions (one faulty UI listener must not break other listeners or network processing); define callback ordering and thread identity; UI marshals display changes onto JavaFX Application Thread with `Platform.runLater(...)`. Do not call JavaFX APIs from the network thread. Define terminal cleanup and a policy for unknown UUIDs and duplicate offers.
+**IMPLEMENTED in #61:** `TransferServiceImpl` keeps active transfers by UUID and refuses a duplicate offer. Listeners receive frozen `Transfer` copies, in order, on one thread owned by the service, outside its locks. An exception in one listener does not affect the others. Unknown or finished transfers raise `TransferException`. `close()` fails unfinished transfers and waits up to 5 seconds for the last events. The application stops in this order: `NetworkService.stop()`, `TransferServiceImpl.close()`, then the database (#58).
 
-**OPEN:** Synchronous/asynchronous `sendFile` semantics; connection ownership and close policy; cancel/error propagation; retries/timeouts; progress definition (plaintext bytes, not framed/ciphertext bytes); concurrency/resource quotas; persistence failure policy.
+**PROPOSED:** UI marshals display changes onto JavaFX Application Thread with `Platform.runLater(...)`. Do not call JavaFX APIs from the network thread or the listener thread.
+
+**IN REVIEW in #64 and #65:** connection ownership and close policy, cancel and error propagation, timeouts, and an asynchronous `sendFile(Path, long)`. M6 still has to confirm this signature in #57.
+
+**OPEN:** concurrency/resource quotas; persistence failure policy.
 
 ## 9. Testing and CI — IMPLEMENTED baseline, not a fresh test run
 
@@ -164,7 +172,7 @@ The complete `mvn clean verify` was reported successful by M5 following implemen
 ## 11. Suggested PR sequence — not committed in the reviewed archive
 
 1. **Documentation PR** containing only the reviewed drafts and explicit open questions.
-2. **M5/M7 contract alignment PR** covering timestamp lifecycle alignment (implemented on `feature/transfer-record`, review and merge pending); the `contactId` service signature remains subject to D-01 sign-off. Update unit tests and callers as applicable.
+2. **M5/M7 contract alignment PR** covering timestamp lifecycle alignment (present in the reviewed baseline); the `contactId` service signature remains subject to D-01 sign-off. Update unit tests and callers as applicable.
 3. **M2/M7 payload codec PR** after D-03/D-04/D-06 approval; golden byte fixtures and strict malformed payload tests.
 4. **Secure transport and reception integration PRs** after Crypto review and D-05/D-08; separate persistence, UI and full end-to-end verification.
 
@@ -172,7 +180,7 @@ The complete `mvn clean verify` was reported successful by M5 following implemen
 
 ### Transfer history repository — M5-16
 
-**Status:** Implemented and tested. Timestamp lifecycle approved by M5/M7 and enforced by TransferRecord. Code review and merge pending.
+**Status:** Implemented in the reviewed baseline; tests reported successful. Timestamp lifecycle agreed by M5/M7 and enforced by TransferRecord.
 
 #### Repository contract
 
@@ -204,7 +212,7 @@ Integration tests use isolated temporary SQLite databases and cover insertion, r
 - Final approval of the timestamp storage contract.
 - Integration with the transfer lifecycle managed by M7.
 
-Automatic transfer history insertion is outside the scope of M5-16 and will be addressed in M5-18.
+Automatic transfer history insertion is outside the scope of M5-16; see the M5-18 decision below.
 
 ### Transfer history retention after contact deletion — M5-17
 
@@ -259,3 +267,33 @@ Integration tests in `TransferRecordRepositoryTest` verify:
 - Isolation of unrelated transfer records.
 
 This decision is independent of the transfer timestamp contract.
+
+## 12. M5 follow-up decisions — draft branches, not baseline features
+
+### M5-18 — Automatic terminal history persistence
+
+**Status:** M5 implementation and local tests reported complete; draft PR `feature/M5-18-transfer-history`. Runtime integration with M7 is pending.
+
+- Persist terminal status notifications through `TransferHistoryListener` and `TransferRecordRepository.insertIfAbsent(...)`.
+- Use the unique `transfer_id` and targeted `ON CONFLICT(transfer_id) DO NOTHING` to make repeated notifications idempotent; unrelated SQL errors must not be silently treated as duplicates.
+- Resolve the optional contact ID within the INSERT statement; a missing/deleted contact becomes NULL. No schema change is required.
+- Register the listener on the actual service instance at application composition time. See [M5/M7 integration contract](integration/m5-m7-contract.md).
+
+### M5-EX01 — Explicit history deletion
+
+**Status:** development and 13/13 functional checks reported complete; draft PR `feature/M5-EX01-clear-transfer-history`, dependent on M5-18.
+
+- `deleteAll()` deletes transfer history records, not contacts or schema metadata.
+- UI confirmation precedes deletion; UI is cleared only after successful database deletion. Cancellation preserves records.
+- History retention on contact deletion remains unchanged. Explicit history clearing is distinct from contact deletion. A newly arriving terminal event may create a new record; deletion is not a permanent suppression mechanism.
+
+### M5-EX02 — Removal of simulation features
+
+**Status:** cleanup and handover reported complete on `feature/M5-EX02-remove-simulations`; draft PR depends on EX01. Remaining UI integration belongs to M6 in coordination with M1/M3/M7.
+
+- Remove demo transfers, artificial progress, simulated history and misleading status indicators.
+- Keep transmission disabled until a real service is wired. Do not advertise unverified security guarantees.
+- Preserve contacts, SQLite history and explicit history deletion.
+- Real RSA identity, TCP lifecycle, transfer progress, incoming notifications and cancellation remain integration tasks.
+
+These decisions document work reported on separate branches, not functionality available in the reviewed develop snapshot. M5-EX03 changes documentation only and targets develop independently. Reconcile these status statements after the respective merges.
