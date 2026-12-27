@@ -32,7 +32,7 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-/** Local reference for the PROPOSED contract; no socket, UI or session coordinator implementation. */
+/** Local reference for the approved v1 bytes; no socket, UI or session coordinator implementation. */
 class SignedTransferIntegrationTest {
     private static final Instant NOW = Instant.parse("2026-12-26T20:00:00Z");
     private static Identity sender;
@@ -166,13 +166,13 @@ class SignedTransferIntegrationTest {
     }
 
     private static RsaOaepKeyWrapper wrapper() {
-        // Explicit PROPOSED profile, never provider defaults or negotiated untrusted parameters.
+        // Approved v1 profile, never provider defaults or negotiated untrusted parameters.
         return new RsaOaepKeyWrapper(new OAEPParameterSpec(
                 "SHA-256", "MGF1", MGF1ParameterSpec.SHA256, PSource.PSpecified.DEFAULT));
     }
 
     private static TransferReplayGuard guard() {
-        // Test-only policy values. Production window/capacity/restart handling remain to approve.
+        // Test-only window/capacity; v1 accepts process-local replay protection without restart persistence.
         return new TransferReplayGuard(Clock.fixed(NOW, ZoneOffset.UTC), Duration.ofSeconds(60), 10);
     }
 

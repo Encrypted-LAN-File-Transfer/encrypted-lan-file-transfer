@@ -11,7 +11,7 @@ import java.util.HexFormat;
 import java.util.Objects;
 import java.util.UUID;
 
-/** Strict, bounded codec for the PROPOSED v1 payload; not wired into M2. */
+/** Strict, bounded codec for the approved v1 payload; M2 production wiring remains separate. */
 public final class TransferHeaderCodec {
     private static final byte[] SIGNING_DOMAIN = "ELAN-OFFER\0".getBytes(StandardCharsets.US_ASCII);
     // UUID16 + nameLength4 + size8 + chunkSize4 + version1 + fingerprints64

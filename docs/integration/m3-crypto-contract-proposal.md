@@ -1,15 +1,26 @@
-# M3 / M4 / M2 / M7 — signed offer and final ACK proposal
+# M3 / M4 / M2 / M7 — approved v1 signed offer and final ACK contract
 
-**Status: PROPOSED, NOT APPROVED OR CONNECTED TO THE NETWORK.** Updated 2026-12-26.
+**Status: V1 BYTE FORMAT AND LIFECYCLE APPROVED; APPLICATION INTEGRATION PENDING.**
+Updated 2026-12-27. The historical filename is retained so existing issue/PR links keep working.
 
-This document makes the remaining Crypto decisions reviewable for issues
+This document records the common Crypto contract discussed in issues
 [#59](https://github.com/Encrypted-LAN-File-Transfer/encrypted-lan-file-transfer/issues/59)
 and [#63](https://github.com/Encrypted-LAN-File-Transfer/encrypted-lan-file-transfer/issues/63).
 It supplements, and does not silently replace, `docs/protocol.md` or `docs/decisions.md`.
-The local reference classes are in `com.encryptedlan.transfer.protocol`.
-No M2 codec, M4 facade or M7 service was changed to adopt this proposal.
+The implementation is in `com.encryptedlan.transfer.protocol`, merged into
+`develop` with #39. The approvals are recorded here:
 
-## Already agreed versus proposed
+- [M7: header, OAEP and ACK; v1 lifecycle](https://github.com/Encrypted-LAN-File-Transfer/encrypted-lan-file-transfer/issues/63#issuecomment-8103337859).
+- [M3: no resume, cleanup and replay limitations](https://github.com/Encrypted-LAN-File-Transfer/encrypted-lan-file-transfer/issues/63#issuecomment-8104296137).
+- [M2: exact offer and ACK payloads](https://github.com/Encrypted-LAN-File-Transfer/encrypted-lan-file-transfer/issues/63#issuecomment-8116280113).
+- [M4: formats and Crypto parameters](https://github.com/Encrypted-LAN-File-Transfer/encrypted-lan-file-transfer/issues/63#issuecomment-8122570422).
+
+Approval of these bytes does not mean the full application is wired. M7's
+network integration is in draft PRs #64/#65; production payload codecs and the
+partial-frame timeout correction remain M2 work. No M2/M4/M7 implementation is
+changed by this documentation update.
+
+## Scope of the v1 agreement
 
 The shared chunk implementation is M4's `CryptoService` / `CryptoServiceImpl`,
 with `ChunkMetadata` and `CryptoContext`, from #47. The duplicate M3 chunk manager
@@ -23,20 +34,20 @@ Existing common chunk layout:
 - The last flag comes from authenticated file size and chunk size.
 - M7 handles ordering, total size, publication and transfer states.
 
-M2/M7 confirmed offer business fields and chunk size 65536 in #63. **The extra
-offer fields, complete OAEP profile, timestamp units, signature domain, ACK bytes
-and reserved ACK nonce below are new proposals requiring joint confirmation.**
+M2/M3/M4/M7 have confirmed the offer fields, chunk size 65536, OAEP profile,
+timestamp units, canonical signed bytes and authenticated ACK below. The
+existing golden vectors remain unchanged.
 
 Earlier threads contain conflicting proposals: #19 discussed JSON and #37 an
 unauthenticated UUID-only ACK; the newer #59/#63 discussion calls for binary
-payloads and an authenticated ACK. This proposal follows that newer direction,
-without treating the precise cryptographic bytes as already approved. #29 and
-the existing decision log also leave a whole-file SHA-256 digest open. This v1
-candidate does not include a file digest; if the team requires one, it must be
-included in the authenticated metadata with its computation/publication rules
-agreed before the format is frozen. The ACK's header digest is **not** a file hash.
+payloads and an authenticated ACK. This contract records the newer explicit
+approvals rather than the older alternatives. The agreed v1 does not add a
+whole-file digest: authenticated chunks are combined with M7's order, final-size
+and publication checks. A future whole-file digest would require a separate
+agreement on its authenticated representation. The ACK's header digest is
+**not** a file hash.
 
-## 1. Proposed signed TRANSFER_OFFER v1
+## 1. Approved signed TRANSFER_OFFER v1
 
 Keep the existing TCP framing: TYPE byte | payload length int32 BE | payload.
 All numbers below are big-endian. UUID means most-significant long followed by
@@ -74,7 +85,7 @@ the same signed metadata. Reject invalid UTF-8, non-NFC names, unknown versions,
 invalid sizes, truncated fields and trailing bytes. Do not normalize incoming
 signed data and then verify different bytes.
 
-Proposed fixed v1 algorithms: RSA-3072; `SHA256withRSA`; RSA-OAEP SHA-256 with
+Fixed v1 algorithms: RSA-3072; `SHA256withRSA`; RSA-OAEP SHA-256 with
 **MGF1-SHA256 and an empty PSpecified label**; fresh AES-256 key per transfer;
 AES-GCM with 128-bit tags. Pin the OAEP parameters locally with
 `OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256,
@@ -110,9 +121,11 @@ window and cache capacity are application configuration, not hard-coded protocol
 defaults. Verification consumes an authenticated UUID before unwrap/context
 creation/user acceptance: retries after failure or rejection need a **new UUID
 and a new AES key**. Cache-full and clock rollback fail closed. The current cache
-is process-local; restart-safe replay policy is still unresolved.
+is process-local. V1 explicitly accepts that this cache is lost at restart;
+protection across restarts is not provided. Do not advertise persistent replay
+protection or silently restore an old transfer/context as a resume operation.
 
-## 2. Proposed authenticated TRANSFER_ACK v1
+## 2. Approved authenticated TRANSFER_ACK v1
 
 Send only after M7's publication method returns successfully. Do not send it
 from a generic `COMPLETED` listener: that callback can run before the publication
@@ -150,13 +163,34 @@ The sender uses `FinalAckAuthenticator.forSender(sentHeader, key)` and
 COMPLETED. An identical authenticated duplicate returns false. Invalid or
 conflicting ACKs throw `CryptoException` without authorizing a transition.
 
-If an ACK is lost, retain the already published file and resend cached ACK bytes.
-A duplicated completion/ACK must not open or publish another file. M7 must bound
-the completed-transfer cache and its lifetime. **Numeric timeout/retry/retention
-values and retry triggers still require agreement.** At expiry release the ACK
-object and M4 context, but never delete a successfully published file just
-because its ACK was lost. Closing the ACK object releases its key reference;
-provider/JVM memory erasure is not guaranteed.
+### Agreed v1 connection lifecycle
+
+- One transfer per connection; **no resume or automatic retry after disconnection**.
+  A new attempt uses a new UUID, a fresh AES key and a fresh nonce prefix.
+- The sender uses a **one-minute inactivity limit** after acceptance, including
+  the wait for the final ACK. Keep this as a constant for v1, not a new user setting.
+  It is a business deadline independent of M2's 30-second socket read timeout.
+- Actual transfer progress resets the inactivity deadline; merely receiving
+  bytes of an incomplete frame does not. The independent timer in #65 closes
+  the connection at expiration even if a read is still pending. This replaces
+  the earlier estimate of up to 90 seconds based on socket timeouts alone.
+- Without a valid ACK before expiry/disconnection, the sender becomes FAILED.
+  An ACK already authenticated leaves it COMPLETED after a later disconnect.
+- The receiver keeps a successfully published file even if ACK delivery fails.
+  A duplicated completion/ACK must not open or publish another file.
+- Keep the needed key/context until ACK creation and its attempted send; release
+  the ACK object and M4 context when the connection closes. Do not do that early
+  from a generic terminal-state listener.
+
+The ACK helper caches its bytes so duplicate creation calls on that same object
+do not encrypt again. This API behavior does not implement a reconnect/retry
+protocol or require a completed-transfer cache in v1. Closing the object releases
+its key reference; provider/JVM memory erasure is not guaranteed.
+
+Sources: [M3/M4 agreement on the one-minute constant](https://github.com/Encrypted-LAN-File-Transfer/encrypted-lan-file-transfer/issues/63#issuecomment-8104742230)
+and [M7's independent-timer correction](https://github.com/Encrypted-LAN-File-Transfer/encrypted-lan-file-transfer/issues/63#issuecomment-8104974269).
+The socket/receiver implementation and acceptance-decision deadline remain
+separate M1/M2/M7 integration concerns; no new numeric decision timeout is approved here.
 
 ### Independent ACK test vector
 
@@ -195,16 +229,16 @@ not cryptographic proof and must not authorize sender success or file publicatio
 
 | Team item | Next required action |
 | --- | --- |
-| #59 / #63 | M2/M4/M7 confirm or amend the proposed offer/ACK bytes and policies |
-| #39 / #47 | Keep one M4 facade; reviewed M3 primitives are already pushed in #39 |
-| #60 then #61 | M7 merges acceptance-race fix before local receive service |
-| #54 / #55 / #56 | M7 Unicode, receive-termination tests and lifecycle docs remain separate PRs |
-| #62 | Outgoing reader still needs real network/Crypto orchestration |
+| #59 / #63 | Offer/ACK bytes and v1 lifecycle confirmed; track integration and remaining limits |
+| #39 / #47 | #39 merged; retain the single shared M4 facade and original authorship |
+| #60 / #61 | Both merged into develop; local receive service is available |
+| #54 / #55 / #56 | Unicode and receive-termination fixes merged; lifecycle docs remain a separate PR |
+| #64 / #65 | Draft network receive/send adapters; M2 codecs and application wiring still pending |
 | #63 M1/M2 | M2 owns partial-frame timeout fix; do not deploy while framing can desynchronize |
 | #57 / #58 | M7/M5/M6 finalize contact ID API and callback/thread ownership |
 | #48 / #49 | M5/M7 finalize history integration and M5 resolves README conflict |
 | #42 / #45 / #50 / #51 | Network settings and UI/history integration belong to their owners |
 
 Do not advertise the complete application as ready until these integration
-decisions and their runtime checks are complete. No automatic GitHub publication
-or protocol adoption is implied by this local proposal.
+decisions and their runtime checks are complete. Approval of the common byte
+contract is not a claim that the full network application is ready.

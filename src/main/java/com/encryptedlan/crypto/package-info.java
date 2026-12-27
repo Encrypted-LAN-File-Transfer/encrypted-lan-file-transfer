@@ -43,9 +43,9 @@
  * {@link com.encryptedlan.crypto.RsaOaepKeyWrapper} wraps AES-256 keys for an
  * RSA-3072 recipient using OAEP with SHA-256. Its constructor requires explicit
  * OAEPParameterSpec settings, including the MGF1 digest and label, which must
- * be agreed and pinned by the application. It never tries alternative profiles
- * after a failure. Tests use MGF1-SHA256 and an empty label as an explicit test
- * profile; that is not approval of a shared handshake format.
+ * be pinned by the application. The approved v1 profile uses MGF1-SHA256 and an
+ * empty PSpecified label, as recorded in issue #63 and the integration contract.
+ * The primitive never tries alternative profiles after a failure.
  *
  * <p>Each call creates a new Cipher and uses the Java wrap/unwrap APIs. Invalid
  * ciphertext, wrong recipients/profiles, or recovered keys that are not AES-256
@@ -73,8 +73,8 @@
  * byte, 0 or 1), totaling 25 bytes. FILE_CHUNK still uses a nonnegative int index;
  * it is widened to long for nonce/AAD encoding. The sender generates the prefix
  * once with SecureRandom; both peers must receive the same authenticated value.
- * A local signed-offer proposal carries it in authenticated metadata; that wire
- * format is not yet jointly approved (see docs/integration/m3-crypto-contract-proposal.md).
+ * The approved v1 signed offer carries it in authenticated metadata (see
+ * docs/integration/m3-crypto-contract-proposal.md for the agreement and byte layout).
  * The receiver must never generate a replacement or silently default to zero.
  * The last flag is derived from authenticated file/chunk sizes, so it needs no
  * extra FILE_CHUNK field.
@@ -82,17 +82,20 @@
  * encryption of an index within a context. Context removal permits no assumption
  * that key bytes have been wiped from provider/JVM copies. Receiving contexts
  * must not be released by a generic terminal-state listener before an
- * authenticated final ACK is produced; retention/retransmission remains a joint
- * protocol decision. {@link com.encryptedlan.crypto.StubCryptoService} is for
+ * authenticated final ACK is produced and its send is attempted. V1 has no resume
+ * after disconnection; the coordinator releases contexts when the connection
+ * closes and keeps a file that was already published even if its ACK is lost.
+ * {@link com.encryptedlan.crypto.StubCryptoService} is for
  * tests only and provides no authentication or confidentiality.
  *
  * <p>The local integration tests exercise M3 RSA wrapping, M4 encryption and
  * decryption, and M7 file publication/cleanup. Additional reference classes in
- * {@code com.encryptedlan.transfer.protocol} implement a PROPOSED signed-header
+ * {@code com.encryptedlan.transfer.protocol} implement the approved v1 signed-header
  * codec/authenticator and final ACK authenticator. Their tests use framed
  * in-memory messages, pinned peer keys, replay checks, the shared M4 facade and
- * M7 publication. They do not implement the real network/session coordinator or
- * establish approval of the proposed wire format.
+ * M7 publication. M7's separate draft adapters in PRs #64/#65 use these primitives
+ * with real connections; production payload codecs and application wiring still
+ * need integration. Passing primitive tests alone does not validate that wiring.
  *
  * <h2>Request timestamp and replay protection</h2>
  * {@link com.encryptedlan.crypto.TransferReplayGuard} checks an already verified
@@ -102,15 +105,20 @@
  * its AES session. Live IDs are never evicted to admit new requests. Future-dated
  * requests remain cached through timestamp + allowed skew; clock rollback fails
  * closed until time catches up. The cache is in memory and does not survive an
- * application restart. Policy values, restart behavior and actual header/service
- * integration remain joint decisions with M7.
+ * application restart. This process-local limitation is explicitly accepted for
+ * v1. Time-window/capacity values remain application configuration, not defaults
+ * chosen by the primitive. Any future persistent replay policy requires a
+ * separate agreement.
  *
- * <h2>Integration still requiring team agreement</h2>
+ * <h2>Application integration and remaining limits</h2>
  * Certificate creation and startup/UI integration need M5/M6 coordination.
- * The CryptoService contract, complete OAEP parameters (including the MGF1
- * digest and label), canonical signed-header bytes, timestamps/replay policy,
- * nonce/AAD layout and final acknowledgment need M2/M4/M7 agreement. The existing
- * primitives do not establish a complete authenticated transfer protocol.
+ * M2/M3/M4/M7 have approved the byte contract, OAEP profile, nonce/AAD layout and
+ * final ACK. V1 uses a one-minute inactivity deadline after acceptance, including
+ * the ACK wait, independent of the socket timeout; incoming bytes alone do not
+ * reset it. There is no automatic resume and no extra whole-file digest in v1.
+ * Production payload codecs, partial-frame handling, peer/connection binding,
+ * other control-message rules and resource quotas still need runtime integration.
+ * The existing primitives alone do not establish a complete authenticated channel.
  * Never log keys, passphrases, or plaintext file contents.
  */
 package com.encryptedlan.crypto;
