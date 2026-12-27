@@ -1,7 +1,7 @@
 package com.encryptedlan.transfer;
 
-import static com.encryptedlan.transfer.TestPayloadCodec.codeOf;
-import static com.encryptedlan.transfer.TestPayloadCodec.idBytes;
+import static com.encryptedlan.transfer.PayloadBytes.codeOf;
+import static com.encryptedlan.transfer.PayloadBytes.idBytes;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -43,6 +43,7 @@ import java.util.Optional;
 import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.Callable;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
@@ -58,7 +59,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
-/** Real sockets on this computer and real crypto. Only the M2 codec and contacts are test doubles. */
+/** Real sockets on this computer and real crypto. Only the contacts are test doubles. */
 @Timeout(30)
 class IncomingConnectionHandlerTest {
 
@@ -325,7 +326,7 @@ class IncomingConnectionHandlerTest {
 
     @Test
     void waitsForTheUserLongerThanTheSocketTimeout() throws Exception {
-        try (Sender peer = new Sender(10, sender, connectTo(handler, 100))) {
+        try (Sender peer = new Sender(10, sender, () -> connectTo(handler, 100))) {
             peer.offerAndWait();
             Thread.sleep(400);
             service.acceptTransfer(peer.id, folder);
@@ -340,7 +341,7 @@ class IncomingConnectionHandlerTest {
     void failsWhenSenderStopsSendingAfterAcceptance() throws Exception {
         IncomingConnectionHandler impatient =
                 newHandler(service, Duration.ofSeconds(20), Duration.ofMillis(300));
-        try (Sender peer = new Sender(10, sender, connectTo(impatient, 100))) {
+        try (Sender peer = new Sender(10, sender, () -> connectTo(impatient, 100))) {
             peer.acceptInto(folder);
             awaitStatus(TransferStatus.FAILED);
         }
@@ -355,8 +356,10 @@ class IncomingConnectionHandlerTest {
              Socket client = new Socket(server.getInetAddress(), server.getLocalPort())) {
             Socket accepted = server.accept();
             accepted.setSoTimeout(100);
-            impatient.handle(new PeerConnection(accepted));
-            Sender peer = new Sender(10, sender, new PeerConnection(client));
+            Sender peer = new Sender(10, sender, () -> {
+                impatient.handle(new PeerConnection(accepted));
+                return new PeerConnection(client);
+            });
             peer.acceptInto(folder);
 
             // One byte before each read timeout, so no read ever times out.
@@ -408,7 +411,7 @@ class IncomingConnectionHandlerTest {
     void failsWhenTheUserNeverDecides() throws Exception {
         IncomingConnectionHandler impatient =
                 newHandler(service, Duration.ofMillis(250), Duration.ofSeconds(20));
-        try (Sender peer = new Sender(10, sender, connectTo(impatient, 100))) {
+        try (Sender peer = new Sender(10, sender, () -> connectTo(impatient, 100))) {
             peer.offerAndWait();
             awaitStatus(TransferStatus.FAILED);
             waitUntil(() -> impatient.openConnections() == 0);
@@ -421,7 +424,7 @@ class IncomingConnectionHandlerTest {
         IncomingOfferVerifier verifier = new IncomingOfferVerifier(contacts(), recipient,
                 new TransferReplayGuard(Clock.systemUTC(), Duration.ofMinutes(5), 100),
                 new CryptoServiceImpl());
-        return new IncomingConnectionHandler(service, verifier, new TestPayloadCodec(),
+        return new IncomingConnectionHandler(service, verifier, new TransferPayloadCodec(),
                 decisionTimeout, stallTimeout);
     }
 
@@ -477,7 +480,7 @@ class IncomingConnectionHandlerTest {
     /** The other computer: signs, encrypts and sends a file. */
     private final class Sender implements AutoCloseable {
         private final UUID id = UUID.randomUUID();
-        private final TestPayloadCodec codec = new TestPayloadCodec();
+        private final TransferPayloadCodec codec = new TransferPayloadCodec();
         private final CryptoServiceImpl crypto = new CryptoServiceImpl();
         private final byte[] content;
         private final byte[] offer;
@@ -489,11 +492,11 @@ class IncomingConnectionHandlerTest {
         }
 
         private Sender(int size, Identity identity) throws Exception {
-            this(size, identity, senderNetwork.connect("127.0.0.1", port));
+            this(size, identity, () -> senderNetwork.connect("127.0.0.1", port));
         }
 
-        private Sender(int size, Identity identity, PeerConnection connection) throws Exception {
-            this.connection = connection;
+        private Sender(int size, Identity identity, Callable<PeerConnection> connect)
+                throws Exception {
             content = new byte[size];
             new Random(size).nextBytes(content);
             SecretKey key = new SessionKey().getKey();
@@ -506,6 +509,7 @@ class IncomingConnectionHandlerTest {
             offer = TransferHeaderAuthenticator.sign(header, identity);
             ack = FinalAckAuthenticator.forSender(header, key);
             crypto.initContext(id, key, header.noncePrefix(), size, CHUNK);
+            connection = connect.call();
         }
 
         private void send(MessageType type, byte[] payload) throws NetworkException {

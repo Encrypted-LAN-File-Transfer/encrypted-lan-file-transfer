@@ -1,7 +1,7 @@
 package com.encryptedlan.transfer;
 
-import static com.encryptedlan.transfer.TestPayloadCodec.codeOf;
-import static com.encryptedlan.transfer.TestPayloadCodec.idBytes;
+import static com.encryptedlan.transfer.PayloadBytes.codeOf;
+import static com.encryptedlan.transfer.PayloadBytes.idBytes;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -50,7 +50,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
-/** Real sockets on this computer and real crypto. Only the M2 codec and contacts are test doubles. */
+/** Real sockets on this computer and real crypto. Only the contacts are test doubles. */
 @Timeout(30)
 class OutgoingFileSenderTest {
 
@@ -64,7 +64,7 @@ class OutgoingFileSenderTest {
     @TempDir
     Path folder;
 
-    private final TestPayloadCodec codec = new TestPayloadCodec();
+    private final TransferPayloadCodec codec = new TransferPayloadCodec();
     private final NetworkServiceImp aliceNetwork = new NetworkServiceImp();
     private final NetworkServiceImp bobNetwork = new NetworkServiceImp();
     private final TransferServiceImpl aliceService = new TransferServiceImpl();
