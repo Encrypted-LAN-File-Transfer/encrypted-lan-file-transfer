@@ -2,7 +2,7 @@
 
 **Project:** Encrypted LAN File Transfer  
 **Baseline:** uploaded `encrypted-lan-file-transfer-develop (4).zip`, reviewed 2026-11-20  
-**Status:** **DRAFT — framing is implemented; application payload layouts are proposed and require joint M2/M7/Crypto approval**  
+**Status:** **FRAMING AND M2 BINARY PAYLOAD CODEC IMPLEMENTED — signed offer and authenticated ACK remain separate M3/M4 contracts; cross-team integration approval is still required**  
 **Related:** `docs/decisions.md`, `MessageCodec`, `MessageType`, `PeerConnection`
 
 > **Status markers:** **IMPLEMENTED** = present in archive; **PROPOSED** = precise candidate for future byte-compatible implementation; **OPEN** = unresolved, must not be silently assumed. This specification distinguishes transport framing from business payload encoding.
@@ -12,7 +12,7 @@
 ```text
 TCP socket (M1 NetworkService / PeerConnection)
   -> framing (M2 MessageCodec: TYPE | LENGTH | PAYLOAD)
-  -> application payload codec (M2/M7: NOT IMPLEMENTED)
+  -> application payload codec (M2: implemented; M7 integration in progress)
   -> TransferService orchestration (M7: NOT IMPLEMENTED)
   -> Crypto/session + safe file receiver + persistence (integration pending)
 ```
@@ -73,7 +73,7 @@ Numeric codes are explicit enum values, not ordinals. Existing assignments must 
 
 ## 3. Why a separate business-payload contract is required
 
-**IMPLEMENTED:** `Message.getType()` and `getPayload()` expose type and opaque bytes. **NOT IMPLEMENTED:** any class serializing offer/accept/reject/chunk/complete/ack/error metadata. Framing examples cannot be consumed as transfer messages without the agreed business structure and validation.
+**IMPLEMENTED:** `Message.getType()` and `getPayload()` expose type and opaque bytes. M2 now implements the agreed ACCEPT, REJECT, FILE_CHUNK, COMPLETE and ERROR payload layouts in `TransferPayloadCodec`; see §12. The signed OFFER and authenticated final ACK remain outside this codec and belong to the M3/M4 contract.
 
 ## 4. Common primitive encodings — PROPOSED
 
@@ -99,7 +99,7 @@ All fields are in the exact listed order, with **no padding, trailing optional f
 - `chunkData`: exact bytes in this message; size and sequencing must be validated against offered chunk size, file size and the chosen encryption format.
 - File progress counts **plaintext file bytes**, not ciphertext tags, headers or resends (**PROPOSED**, not currently enforced in `Transfer`).
 
-## 6. Proposed business payloads — DRAFT, NOT IMPLEMENTED
+## 6. Initial business-payload proposal — superseded for implemented message types by §12
 
 This table is a **candidate specification** based on the M2/M7 team messages; its fields are not implemented or approved.
 
@@ -173,3 +173,48 @@ For each message type, test exact byte encoding, decoding, rejected truncation, 
 | Wire compatibility/versioning and interoperability fixtures | All | **Open** |
 
 **Approval record:** pending. No encoded M2/M7 application payload can be called wire-compatible or production-secure before the above decisions and implementation/tests are completed.
+
+## 12. M2 payload codec — IMPLEMENTED on `feature/m2-framing-protocol`
+
+The implementation is `com.encryptedlan.transfer.TransferPayloadCodec`, which
+implements both M7 interfaces: `SendPayloadCodec` and `ReceivePayloadCodec`.
+It encodes/decodes application payload bytes only; `MessageCodec` continues to
+own the outer TYPE/LENGTH frame. All integer fields are big-endian.
+
+| Message | Payload layout | Exact/maximum size |
+|---|---|---:|
+| `TRANSFER_ACCEPT` | UUID16 | exactly 16 bytes |
+| `TRANSFER_REJECT` | UUID16 + reasonCode int32 | exactly 20 bytes; reason 1 or 2 |
+| `FILE_CHUNK` | UUID16 + index int32 + encrypted bytes | 37 bytes minimum; 1 MiB maximum total payload |
+| `TRANSFER_COMPLETE` | UUID16 | exactly 16 bytes |
+| `TRANSFER_ERROR` | UUID16 + errorCode int32 + messageLength int32 + UTF-8 message | 24..1048 bytes; message 0..1024 UTF-8 bytes |
+
+UUID bytes are the most-significant 64-bit value followed by the least-significant
+64-bit value. `FILE_CHUNK` indices must be nonnegative. The encrypted chunk
+contains ciphertext followed by its 16-byte AES-GCM tag; a nonempty plaintext
+chunk therefore has at least 17 encrypted bytes. The codec caps the complete
+chunk payload at the existing 1 MiB M2 frame-payload limit, including its
+20-byte UUID/index prefix. The upper transfer layer still validates the actual
+chunk index, expected plaintext/ciphertext size and transfer state against the
+authenticated offer.
+
+Reject reason codes: `1 = REJECT_BY_USER`, `2 = REJECT_INVALID_OFFER`.
+Error codes: `1 = ERROR_CANCELLED`, `2 = ERROR_INVALID_MESSAGE`,
+`3 = ERROR_DECRYPTION`, `4 = ERROR_FILE`. An empty error message is valid.
+
+Decoder behavior is strict: exact fixed lengths, no trailing bytes, no unknown
+reason/error codes, no negative chunk index, no invalid declared message length,
+and no malformed UTF-8. Encoder arguments are validated and invalid arguments
+raise `IllegalArgumentException`; malformed received payloads raise
+`IOException`. The decoder copies encrypted chunk bytes out of the input
+payload. No remote length is used for an allocation until it has been bounded.
+
+The two interface files in this branch intentionally match the definitions
+introduced in M7 PR #65. One implementation class handles the overlapping
+`encodeError` and `decodeError` methods; there is no duplicate error codec.
+
+**Not implemented by this class:** signed `TRANSFER_OFFER`, authenticated
+`TRANSFER_ACK`, crypto verification, file publication, chunk ordering, and
+transfer lifecycle. Those remain responsibilities of M3/M4/M7 as documented
+above. The current payload codec does not make the whole transfer protocol
+approved or production-ready by itself.
