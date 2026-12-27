@@ -22,6 +22,21 @@ import java.util.UUID;
  */
 public final class TransferRecordRepository {
 
+    private static final String INSERT_SQL = """
+            INSERT INTO transfer_records (
+                transfer_id,
+                contact_id,
+                file_name,
+                file_size,
+                bytes_done,
+                direction,
+                status,
+                started_at,
+                completed_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """;
+
     private final Database database;
 
     public TransferRecordRepository(Database database) {
@@ -36,56 +51,13 @@ public final class TransferRecordRepository {
     public TransferRecord insert(TransferRecord record)
             throws SQLException {
 
-        Objects.requireNonNull(record, "record");
-
-        if (record.id() != null) {
-            throw new IllegalArgumentException(
-                    "A new transfer record must not have an ID");
-        }
-
-        String sql = """
-                INSERT INTO transfer_records (
-                    transfer_id,
-                    contact_id,
-                    file_name,
-                    file_size,
-                    bytes_done,
-                    direction,
-                    status,
-                    started_at,
-                    completed_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """;
+        validateNewRecord(record);
 
         try (Connection conn = database.getConnection();
              PreparedStatement stmt = conn.prepareStatement(
-                     sql, Statement.RETURN_GENERATED_KEYS)) {
+                     INSERT_SQL, Statement.RETURN_GENERATED_KEYS)) {
 
-            stmt.setString(
-                    1, record.transferId().toString());
-
-            if (record.contactId() == null) {
-                stmt.setNull(2, Types.INTEGER);
-            } else {
-                stmt.setLong(2, record.contactId());
-            }
-
-            stmt.setString(3, record.fileName());
-            stmt.setLong(4, record.fileSize());
-            stmt.setLong(5, record.bytesDone());
-            stmt.setString(6, record.direction().name());
-            stmt.setString(7, record.status().name());
-
-            stmt.setString(
-                    8, record.startedAt().toString());
-
-            if (record.completedAt() == null) {
-                stmt.setNull(9, Types.VARCHAR);
-            } else {
-                stmt.setString(
-                        9, record.completedAt().toString());
-            }
+            bindRecord(stmt, record);
 
             stmt.executeUpdate();
 
@@ -109,6 +81,90 @@ public final class TransferRecordRepository {
 
             throw new SQLException(
                     "Unable to retrieve generated transfer record ID");
+        }
+    }
+
+    /**
+     * Inserts a transfer record only if its transfer ID
+     * does not already exist.
+     *
+     * @return true if inserted, false if already present
+     */
+    public boolean insertIfAbsent(TransferRecord record)
+            throws SQLException {
+
+        validateNewRecord(record);
+
+        String sql = """
+                INSERT INTO transfer_records (
+                    transfer_id,
+                    contact_id,
+                    file_name,
+                    file_size,
+                    bytes_done,
+                    direction,
+                    status,
+                    started_at,
+                    completed_at
+                )
+                VALUES (?, (SELECT id FROM contacts WHERE id = ?),
+                        ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(transfer_id) DO NOTHING
+                """;
+
+        try (Connection conn = database.getConnection();
+             PreparedStatement stmt =
+                     conn.prepareStatement(sql)) {
+
+            bindRecord(stmt, record);
+
+            return stmt.executeUpdate() == 1;
+        }
+    }
+
+    /**
+     * Validates a record before insertion.
+     */
+    private void validateNewRecord(TransferRecord record) {
+
+        Objects.requireNonNull(record, "record");
+
+        if (record.id() != null) {
+            throw new IllegalArgumentException(
+                    "A new transfer record must not have an ID");
+        }
+    }
+
+    /**
+     * Binds a transfer record to an INSERT statement.
+     */
+    private void bindRecord(
+            PreparedStatement stmt,
+            TransferRecord record) throws SQLException {
+
+        stmt.setString(
+                1, record.transferId().toString());
+
+        if (record.contactId() == null) {
+            stmt.setNull(2, Types.INTEGER);
+        } else {
+            stmt.setLong(2, record.contactId());
+        }
+
+        stmt.setString(3, record.fileName());
+        stmt.setLong(4, record.fileSize());
+        stmt.setLong(5, record.bytesDone());
+        stmt.setString(6, record.direction().name());
+        stmt.setString(7, record.status().name());
+
+        stmt.setString(
+                8, record.startedAt().toString());
+
+        if (record.completedAt() == null) {
+            stmt.setNull(9, Types.VARCHAR);
+        } else {
+            stmt.setString(
+                    9, record.completedAt().toString());
         }
     }
 

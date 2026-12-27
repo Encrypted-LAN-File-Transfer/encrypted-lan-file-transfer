@@ -242,6 +242,44 @@ class PeerConnectionTest {
     }
 
     @Test
+    void receiveResumesAfterTimeoutInsideFrame() throws Exception {
+        try (ServerSocket server = new ServerSocket(0);
+             Socket remote = new Socket("localhost", server.getLocalPort());
+             Socket local = server.accept()) {
+
+            local.setSoTimeout(300);
+            PeerConnection peer = new PeerConnection(local);
+            OutputStream out = remote.getOutputStream();
+
+            out.write(new byte[]{4, 0, 0, 0, 3, 1});
+            out.flush();
+
+            NetworkException timeout = assertThrows(
+                    NetworkException.class,
+                    peer::receive
+            );
+            assertInstanceOf(SocketTimeoutException.class, timeout.getCause());
+
+            // Complete the first payload, then send a second empty frame.
+            out.write(new byte[]{2, 3, 2, 0, 0, 0, 0});
+            out.flush();
+
+            Message first = peer.receive();
+            assertNotNull(first);
+            assertEquals(MessageType.FILE_CHUNK, first.getType());
+            assertArrayEquals(new byte[]{1, 2, 3}, first.getPayload());
+
+            Message second = peer.receive();
+            assertNotNull(second);
+            assertEquals(MessageType.TRANSFER_ACCEPT, second.getType());
+            assertArrayEquals(new byte[0], second.getPayload());
+
+            peer.close();
+            remote.close();
+        }
+    }
+
+    @Test
     void sendShouldNotifyWhenOutputFails() throws Exception {
 
         AtomicInteger callbackCount = new AtomicInteger(0);
