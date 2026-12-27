@@ -1,6 +1,9 @@
 
 package com.encryptedlan.transfer;
 
+/**
+ * Receives transfer lifecycle events.
+ */
 public interface TransferListener {
 
     void onStatusChanged(Transfer transfer);
