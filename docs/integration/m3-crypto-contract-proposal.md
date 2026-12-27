@@ -15,10 +15,10 @@ The implementation is in `com.encryptedlan.transfer.protocol`, merged into
 - [M2: exact offer and ACK payloads](https://github.com/Encrypted-LAN-File-Transfer/encrypted-lan-file-transfer/issues/63#issuecomment-8116280113).
 - [M4: formats and Crypto parameters](https://github.com/Encrypted-LAN-File-Transfer/encrypted-lan-file-transfer/issues/63#issuecomment-8122570422).
 
-Approval of these bytes does not mean the full application is wired. M7's
-network integration is in draft PRs #64/#65. M2 has implemented its production
-payload codec and partial-frame correction on its branch; delivery/review and
-application integration remain pending. No M2/M4/M7 implementation is
+Approval of these bytes does not mean the full application is wired. On inspected
+develop baseline `226a41d`, M7's receive adapter #64 and M2's production codec /
+partial-frame correction #66 are merged. Outgoing adapter #65 remains separate;
+application wiring is still pending. No M2/M4/M7 implementation is
 changed by this documentation update.
 
 ## Scope of the v1 agreement
@@ -223,9 +223,9 @@ unwraps the key, uses M4's shared chunk API, publishes with M7, and checks the A
 for empty, small and multi-chunk files. Damaged chunks never reach the writer.
 
 The [M3 integration guide](../crypto/README.md#contrôle-commun-avec-le-vrai-codec-m2)
-also records the combined M2/M3/M7 check: 96 existing tests passed with the real
-M2 payload codec injected into temporary copies of M7's network tests. A
-`docs/protocol.md` merge conflict remains explicitly unresolved. See that guide
+also records the combined M2/M3/M7 check: 96 existing tests passed. The current
+M7 tests already use the real M2 codec, so no fixture adaptation was needed. The
+earlier `docs/protocol.md` conflict is resolved in M2 commit `74110fa`. See that guide
 for pinned snapshots, the reproducible command and the limits of the check.
 
 These tests do not implement or validate real socket orchestration, UI consent,
@@ -239,11 +239,11 @@ not cryptographic proof and must not authorize sender success or file publicatio
 | #59 / #63 | Offer/ACK bytes and v1 lifecycle confirmed; track integration and remaining limits |
 | #39 / #47 | #39 merged; retain the single shared M4 facade and original authorship |
 | #60 / #61 | Both merged into develop; local receive service is available |
-| #54 / #55 / #56 | Unicode and receive-termination fixes merged; lifecycle docs remain a separate PR |
-| #64 / #65 | Draft network adapters; combined test with M2 codec passes, publication/wiring still pending |
-| #63 M1/M2 | Review/merge M2's implemented payload codec and partial-frame fix; resolve protocol document conflict |
+| #54 / #55 / #56 | Unicode, receive-termination checks and lifecycle documentation merged |
+| #64 / #65 | Receive adapter #64 merged; outgoing adapter #65 and application wiring remain separate |
+| #63 / #66 M1/M2 | Payload codec and partial-frame fix merged; protocol document conflict resolved |
 | #57 / #58 | M7/M5/M6 finalize contact ID API and callback/thread ownership |
-| #48 / #49 | M5/M7 finalize history integration and M5 resolves README conflict |
+| #48 / #49 | #48 merged; validate automatic history registration during real application transfers |
 | #42 / #45 / #50 / #51 | Network settings and UI/history integration belong to their owners |
 
 Do not advertise the complete application as ready until these integration

@@ -64,9 +64,13 @@ def overlay_m3(root, m3, m7, allow_doc_conflicts):
     applied = []
     skipped_documents = []
     document_conflicts = []
+    other_modules = []
     for name in filter(None, names):
         if not name.startswith(allowed):
-            raise RuntimeError(f"M3 snapshot has changes outside the review scope: {name}")
+            # M3 may have merged newer develop commits. Other modules come from
+            # the pinned M2/M7 snapshots, not from the M3 component overlay.
+            other_modules.append(name)
+            continue
         path = inside(root, name)
         original, updated = blob(base, name), blob(m3, name)
         present = path.read_bytes() if path.is_file() else None
@@ -88,7 +92,7 @@ def overlay_m3(root, m3, m7, allow_doc_conflicts):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(updated)
         applied.append(name)
-    return applied, skipped_documents, document_conflicts
+    return applied, skipped_documents, document_conflicts, other_modules
 
 
 def inject_real_codec(root):
@@ -98,13 +102,16 @@ def inject_real_codec(root):
         path = root / "src/test/java/com/encryptedlan/transfer" / name
         original = path.read_text(encoding="utf-8")
         if "new TestPayloadCodec()" not in original:
+            if "new TransferPayloadCodec()" in original and "TestPayloadCodec codec" not in original:
+                adapted.append({"file": name, "mode": "already-production"})
+                continue
             raise RuntimeError(f"M7 fixture changed; inspect before adapting it: {name}")
         updated = original.replace("TestPayloadCodec codec", "TransferPayloadCodec codec")
         updated = updated.replace("new TestPayloadCodec()", "new TransferPayloadCodec()")
         updated = updated.replace("Only the M2 codec and contacts are test doubles.",
                                   "Production M2 codec injected for this isolated review; contacts are fixtures.")
         path.write_text(updated, encoding="utf-8")
-        adapted.append(name)
+        adapted.append({"file": name, "mode": "temporary-injection"})
     return adapted
 
 
@@ -144,10 +151,11 @@ def main():
             for entry in bundle.infolist():
                 inside(root, entry.filename)
             bundle.extractall(root)
-        applied, skipped, document_conflicts = overlay_m3(
+        applied, skipped, document_conflicts, other_modules = overlay_m3(
                 root, commits["m3"], commits["m7"], arguments.allow_doc_conflicts)
         report["m3_overlay"] = applied
         report["m3_documents_and_tools_not_applied"] = skipped
+        report["m3_other_module_changes_not_applied"] = other_modules
         report["unresolved_conflicts"] = sorted(set(conflicts + document_conflicts))
         report["merge_ready"] = not report["unresolved_conflicts"]
         report["temporary_test_adaptations"] = inject_real_codec(root)
