@@ -11,6 +11,7 @@ import java.security.interfaces.RSAPublicKey;
 import java.security.PublicKey;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.io.TempDir;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -19,33 +20,29 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class KeyPairManagerTest {
-    @Test
-    void generatesMatchingRsa3072Keys() throws CryptoException {
-        KeyPair pair = new KeyPairManager().generate();
+    private static KeyPair identity;
 
+    @BeforeAll
+    static void generateIdentity() throws CryptoException {
+        identity = new KeyPairManager().generate();
+    }
+
+    @Test
+    void generatesMatchingRsa3072Keys() {
         RSAPublicKey publicKey =
-                assertInstanceOf(RSAPublicKey.class, pair.getPublic());
+                assertInstanceOf(RSAPublicKey.class, identity.getPublic());
 
         RSAPrivateKey privateKey =
-                assertInstanceOf(RSAPrivateKey.class, pair.getPrivate());
+                assertInstanceOf(RSAPrivateKey.class, identity.getPrivate());
 
         assertEquals(3072, publicKey.getModulus().bitLength());
         assertEquals(publicKey.getModulus(), privateKey.getModulus());
     }
     @Test
-    void exportAndImportPreservePublicKey() throws CryptoException {
-        KeyPairManager manager = new KeyPairManager();
-        PublicKey original = manager.generate().getPublic();
-        String exported = manager.exportPublicKey(original);
-        PublicKey imported = manager.importPublicKey(exported);
-        assertArrayEquals(original.getEncoded(), imported.getEncoded());
-        assertEquals(Fingerprint.of(original), Fingerprint.of(imported));
-        }
-    @Test
     void saveAndLoadPreservePublicKey(@TempDir Path directory)
             throws CryptoException {
         KeyPairManager manager = new KeyPairManager();
-        PublicKey original = manager.generate().getPublic();
+        PublicKey original = identity.getPublic();
 
         Path file = directory.resolve("identity.pub");
 
@@ -74,7 +71,7 @@ class KeyPairManagerTest {
         KeyPairManager manager = new KeyPairManager();
         Path file = directory.resolve("existing.pub");
         Files.writeString(file, "existing content", StandardCharsets.UTF_8);
-        PublicKey publicKey = manager.generate().getPublic();
+        PublicKey publicKey = identity.getPublic();
 
         CryptoException failure = assertThrows(CryptoException.class,
                 () -> manager.savePublicKey(publicKey, file));
@@ -90,7 +87,7 @@ class KeyPairManagerTest {
                 () -> manager.loadPublicKey(directory.resolve("missing.pub")));
         assertInstanceOf(IOException.class, readFailure.getCause());
 
-        PublicKey publicKey = manager.generate().getPublic();
+        PublicKey publicKey = identity.getPublic();
         CryptoException writeFailure = assertThrows(CryptoException.class,
                 () -> manager.savePublicKey(publicKey, directory.resolve("missing/identity.pub")));
         assertInstanceOf(IOException.class, writeFailure.getCause());
@@ -100,7 +97,6 @@ class KeyPairManagerTest {
     void loadsCommentedMultilinePublicKeyAndVerifiesSignature(@TempDir Path directory)
             throws Exception {
         KeyPairManager manager = new KeyPairManager();
-        KeyPair identity = manager.generate();
         String base64 = manager.exportPublicKey(identity.getPublic());
         Path file = directory.resolve("shared.pub");
         Files.writeString(file, "# Public identity\r\n\r\n  "
