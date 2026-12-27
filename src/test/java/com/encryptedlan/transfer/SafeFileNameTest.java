@@ -28,6 +28,7 @@ class SafeFileNameTest {
             "a..b",
             "résumé.docx",
             "文件.txt",
+            "folder-\uD83D\uDCC1.txt",
             "CONSOLE.txt",
             "COM10.txt"
     })
@@ -76,10 +77,24 @@ class SafeFileNameTest {
             "file\u202Efdp.exe",
             "file\u200E.txt",
             "file\u2067.txt",
-            "file\u061C.txt"
+            "file\u061C.txt",
+            "broken-\uD83D.txt",
+            "broken-\uDCC1.txt"
     })
     void rejectsUnsafeNames(String name) {
         assertThrows(TransferException.class, () -> SafeFileName.validate(name));
+    }
+
+    @Test
+    void rejectsMalformedNameBeforeStagingBytes(@TempDir Path directory) throws IOException {
+        assertThrows(TransferException.class, () -> {
+            try (var ignored = new IncomingFileWriter(directory, "bad-\uD83D.txt", 0)) {
+                // Opening this writer must fail before the temporary file can be created.
+            }
+        });
+        try (var files = Files.list(directory)) {
+            assertEquals(0, files.count());
+        }
     }
 
     @Test
