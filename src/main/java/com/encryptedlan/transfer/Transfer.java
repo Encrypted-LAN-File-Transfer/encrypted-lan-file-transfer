@@ -24,12 +24,12 @@ public class Transfer {
     }
 
     public Transfer(String fileName, Direction direction, long totalBytes,
-                    Long contactId) {
+            Long contactId) {
         this(UUID.randomUUID(), fileName, direction, totalBytes, contactId);
     }
 
     private Transfer(UUID id, String fileName, Direction direction,
-                     long totalBytes, Long contactId) {
+            long totalBytes, Long contactId) {
         this.id = Objects.requireNonNull(id, "id");
         this.fileName = SafeFileName.validate(fileName);
         this.direction = Objects.requireNonNull(direction, "direction");
@@ -65,19 +65,58 @@ public class Transfer {
     }
 
     public static Transfer incoming(UUID id, String fileName, long totalBytes,
-                                    Long contactId) {
+            Long contactId) {
         return new Transfer(id, fileName, Direction.RECEIVE, totalBytes, contactId);
     }
 
-    public UUID getId() { return id; }
-    public String getFileName() { return fileName; }
-    public Direction getDirection() { return direction; }
-    public long getTotalBytes() { return totalBytes; }
-    public Long getContactId() { return contactId; }
-    public Instant getStartedAt() { return startedAt; }
-    public Instant getCompletedAt() { return completedAt; }
-    public TransferStatus getStatus() { return status; }
-    public long getBytesDone() { return bytesDone; }
+    public UUID getId() {
+        return id;
+    }
+
+    public String getFileName() {
+        return fileName;
+    }
+
+    public Direction getDirection() {
+        return direction;
+    }
+
+    public long getTotalBytes() {
+        return totalBytes;
+    }
+
+    public Long getContactId() {
+        return contactId;
+    }
+
+    public Instant getStartedAt() {
+        return startedAt;
+    }
+
+    public Instant getCompletedAt() {
+        return completedAt;
+    }
+
+    public TransferStatus getStatus() {
+        return status;
+    }
+
+    public long getBytesDone() {
+        return bytesDone;
+    }
+
+    public synchronized TransferSnapshot uiSnapshot() {
+        return new TransferSnapshot(
+                id,
+                fileName,
+                direction,
+                totalBytes,
+                contactId,
+                startedAt,
+                completedAt,
+                bytesDone,
+                status);
+    }
 
     synchronized Snapshot snapshot() {
         return new Snapshot(status, bytesDone, completedAt);

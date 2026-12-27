@@ -215,6 +215,21 @@ public final class TransferRecordRepository {
     }
 
     /**
+     * Deletes all persisted transfer history records.
+     *
+     * @return the number of deleted records
+     * @throws SQLException if the deletion fails
+     */
+    public int deleteAll() throws SQLException {
+        String sql = "DELETE FROM transfer_records";
+
+        try (Connection conn = database.getConnection();
+             PreparedStatement stmt = conn.prepareStatement(sql)) {
+            return stmt.executeUpdate();
+        }
+    }
+
+    /**
      * Converts a SQLite row into a TransferRecord.
      */
     private TransferRecord mapRecord(ResultSet rs)

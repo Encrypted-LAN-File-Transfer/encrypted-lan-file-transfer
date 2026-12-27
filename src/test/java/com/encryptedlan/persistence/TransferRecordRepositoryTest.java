@@ -782,4 +782,92 @@ class TransferRecordRepositoryTest {
                 "report.pdf", 1024L, 1024L, Direction.SEND,
                 TransferStatus.COMPLETED, STARTED_AT, COMPLETED_AT);
     }
+
+    // --------------------------------------------------
+    // M5-EX01: clearing transfer history
+    // --------------------------------------------------
+
+    @Test
+    void shouldDeleteAllTransferRecords() throws SQLException {
+        repository.insert(createRecord());
+        repository.insert(createRecord());
+        assertEquals(2, repository.findAll().size());
+
+        repository.deleteAll();
+
+        assertTrue(repository.findAll().isEmpty());
+    }
+
+    @Test
+    void shouldReturnNumberOfDeletedRecords() throws SQLException {
+        repository.insert(createRecord());
+        repository.insert(createRecord());
+        repository.insert(createRecord());
+
+        assertEquals(3, repository.deleteAll());
+        assertTrue(repository.findAll().isEmpty());
+    }
+
+    @Test
+    void shouldReturnZeroWhenHistoryIsEmpty() throws SQLException {
+        assertTrue(repository.findAll().isEmpty());
+        assertEquals(0, repository.deleteAll());
+    }
+
+    @Test
+    void shouldPreserveContactsWhenClearingHistory() throws Exception {
+        Contact contact = createAndSaveContact();
+        ContactRepository contacts = new ContactRepository(database);
+        repository.insert(new TransferRecord(
+                null, UUID.randomUUID(), contact.id(), "report.pdf",
+                1024L, 1024L, Direction.SEND, TransferStatus.COMPLETED,
+                STARTED_AT, COMPLETED_AT));
+
+        assertEquals(1, repository.deleteAll());
+
+        assertTrue(repository.findAll().isEmpty());
+        assertEquals(1, contacts.findAll().size());
+        Contact remaining = contacts.findById(contact.id()).orElseThrow();
+        assertEquals(contact.alias(), remaining.alias());
+        assertEquals(contact.fingerprint(), remaining.fingerprint());
+    }
+
+    @Test
+    void shouldKeepHistoryEmptyAfterReopeningDatabase() throws SQLException {
+        repository.insert(createRecord());
+        assertEquals(1, repository.deleteAll());
+
+        Database reopened = new Database(databasePath);
+        reopened.initialize();
+        TransferRecordRepository reopenedRepository =
+                new TransferRecordRepository(reopened);
+
+        assertTrue(reopenedRepository.findAll().isEmpty());
+    }
+
+    @Test
+    void shouldAllowNewTransfersAfterClearingHistory() throws SQLException {
+        TransferRecord old = repository.insert(createRecord());
+        assertEquals(1, repository.deleteAll());
+
+        TransferRecord fresh = createRecord();
+        assertTrue(repository.insertIfAbsent(fresh));
+        List<TransferRecord> records = repository.findAll();
+
+        assertEquals(1, records.size());
+        assertEquals(fresh.transferId(), records.get(0).transferId());
+        assertNotEquals(old.transferId(), records.get(0).transferId());
+    }
+
+    @Test
+    void shouldAllowRepeatedHistoryDeletion() throws SQLException {
+        repository.insert(createRecord());
+        assertEquals(1, repository.deleteAll());
+        assertEquals(0, repository.deleteAll());
+
+        repository.insert(createRecord());
+        assertEquals(1, repository.deleteAll());
+        assertEquals(0, repository.deleteAll());
+        assertTrue(repository.findAll().isEmpty());
+    }
 }

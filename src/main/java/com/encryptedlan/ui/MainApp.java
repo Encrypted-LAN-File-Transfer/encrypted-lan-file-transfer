@@ -7,6 +7,29 @@ import com.encryptedlan.contact.ContactService;
 import com.encryptedlan.contact.ContactServiceImpl;
 import com.encryptedlan.persistence.ContactRepository;
 import com.encryptedlan.persistence.Database;
+import com.encryptedlan.persistence.TransferRecord;
+import com.encryptedlan.persistence.TransferRecordRepository;
+import com.encryptedlan.transfer.Transfer;
+import com.encryptedlan.transfer.TransferSnapshot;
+import com.encryptedlan.transfer.TransferService;
+import com.encryptedlan.contact.ContactException;
+import com.encryptedlan.transfer.TransferException;
+import javafx.concurrent.Task;
+import javafx.stage.DirectoryChooser;
+import java.util.UUID;
+import com.encryptedlan.crypto.Identity;
+import com.encryptedlan.crypto.KeyPairManager;
+import com.encryptedlan.persistence.TransferHistoryListener;
+import com.encryptedlan.network.NetworkException;
+import com.encryptedlan.network.NetworkServiceImp;
+import com.encryptedlan.transfer.TransferPayloadCodec;
+import com.encryptedlan.transfer.TransferRuntime;
+import com.encryptedlan.crypto.CryptoException;
+import javafx.scene.control.Dialog;
+import javafx.scene.control.PasswordField;
+import java.util.Arrays;
+import java.util.Optional;
+
 import java.nio.file.Path;
 import java.sql.SQLException;
 import java.util.logging.Level;
@@ -14,10 +37,10 @@ import java.util.logging.Logger;
 import javafx.stage.FileChooser;
 import javafx.scene.control.ListCell;
 import javafx.util.StringConverter;
+
+import com.encryptedlan.transfer.TransferListener;
+import javafx.application.Platform;
 // -------
-import javafx.animation.Animation;
-import javafx.animation.KeyFrame;
-import javafx.animation.Timeline;
 import javafx.application.Application;
 import javafx.beans.InvalidationListener;
 import javafx.beans.Observable;
@@ -35,6 +58,8 @@ import javafx.scene.Node;
 import javafx.scene.Scene;
 import javafx.scene.control.Alert;
 import javafx.scene.control.Button;
+import javafx.scene.control.ButtonBar;
+import javafx.scene.control.ButtonType;
 import javafx.scene.control.ComboBox;
 import javafx.scene.control.ContentDisplay;
 import javafx.scene.control.Hyperlink;
@@ -66,7 +91,6 @@ import javafx.scene.shape.StrokeLineCap;
 import javafx.scene.shape.StrokeLineJoin;
 import javafx.stage.Modality;
 import javafx.stage.Stage;
-import javafx.util.Duration;
 
 import java.io.File;
 import java.util.LinkedHashMap;
@@ -114,20 +138,26 @@ public class MainApp extends Application {
         final String contactFp;
         final String fileName;
         final long fileSize;
-        final double speedMBs;
         private final DoubleProperty bytesDone = new SimpleDoubleProperty();
-        private final ObjectProperty<TransferStatus> status = new SimpleObjectProperty<>(TransferStatus.IN_PROGRESS);
+        private final ObjectProperty<TransferStatus> status = new SimpleObjectProperty<>();
 
-        TransferItem(String id, Direction direction, String contactAlias, String contactFp,
-                String fileName, long fileSize, double bytesDone, double speedMBs) {
-            this.id = id;
-            this.direction = direction;
+        TransferItem(TransferSnapshot snapshot, String contactAlias, String contactFp) {
+            this.id = snapshot.id().toString();
+            this.direction = Direction.valueOf(snapshot.direction().name());
             this.contactAlias = contactAlias;
             this.contactFp = contactFp;
-            this.fileName = fileName;
-            this.fileSize = fileSize;
-            this.speedMBs = speedMBs;
-            this.bytesDone.set(bytesDone);
+            this.fileName = snapshot.fileName();
+            this.fileSize = snapshot.totalBytes();
+            this.bytesDone.set(snapshot.bytesDone());
+            this.status.set(TransferStatus.valueOf(snapshot.status().name()));
+        }
+
+        void updateFromSnapshot(TransferSnapshot snapshot) {
+            if (!id.equals(snapshot.id().toString())) {
+                throw new IllegalArgumentException("Snapshot belongs to a different transfer");
+            }
+            bytesDone.set(snapshot.bytesDone());
+            status.set(TransferStatus.valueOf(snapshot.status().name()));
         }
 
         DoubleProperty bytesDoneProperty() {
@@ -165,7 +195,6 @@ public class MainApp extends Application {
     private static final String I_UPLOAD = "M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12";
     private static final String I_ARROW = "M14 5l7 7m0 0l-7 7m7-7H3";
     private static final String I_TRASH = "M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16";
-    private static final String I_WARN = "M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z";
     private static final String I_SHIELD = "M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z";
 
     // ------------------------------------------------------------------ state
@@ -174,35 +203,128 @@ public class MainApp extends Application {
     private final ObservableList<Contact> contacts = FXCollections.observableArrayList();
 
     private ContactService contactService;
+    private TransferService transferService;
+    private TransferRecordRepository historyRepository;
+    private TransferRuntime runtime;
+    private Identity identity;
+    private Path identityPath;
+    private Label identityStatusLabel;
+    private Label identityFingerprintLabel;
+    private Label identityPublicKeyLabel;
 
-    /**
-     * Extractor => list fires change events when a transfer's status changes
-     * (drives the badge).
-     */
     private final ObservableList<TransferItem> transfers = FXCollections.observableArrayList(
             t -> new Observable[] { t.statusProperty() });
 
-    private final ObservableList<HistoryRecord> history = FXCollections.observableArrayList(
-            new HistoryRecord(Direction.SEND, "Charlie (Workstation)", "project_blueprint.pdf", "18.4 MB",
-                    TransferStatus.COMPLETED, "10 mins ago"),
-            new HistoryRecord(Direction.RECEIVE, "Diana (Linux Server)", "kernel_headers.deb", "45.1 MB",
-                    TransferStatus.COMPLETED, "1 hour ago"),
-            new HistoryRecord(Direction.RECEIVE, "Unknown Peer (192.168.1.50)", "untrusted_script.sh", "2.1 KB",
-                    TransferStatus.REJECTED, "3 hours ago"),
-            new HistoryRecord(Direction.SEND, "Bob (ThinkPad)", "archive_raw.iso", "650 MB", TransferStatus.CANCELLED,
-                    "Yesterday"));
+    private final TransferListener transferUiListener = new TransferListener() {
 
-    private String selectedFileName = "annual_report_confidential.pdf";
-    private long selectedFileSize = (long) (14.2 * 1024 * 1024);
+        @Override
+        public void onStatusChanged(Transfer transfer) {
+            dispatchTransferSnapshot(transfer.uiSnapshot());
+        }
+
+        @Override
+        public void onProgress(Transfer transfer) {
+            dispatchTransferSnapshot(transfer.uiSnapshot());
+        }
+
+        @Override
+        public void onError(Transfer transfer, String message) {
+            LOGGER.log(
+                    Level.WARNING,
+                    "Transfer error [" + transfer.getId() + "]: " + message);
+
+            dispatchTransferSnapshot(transfer.uiSnapshot());
+        }
+    };
+
+    private final ObservableList<HistoryRecord> history = FXCollections.observableArrayList();
+
+    // No file is selected until the user chooses one.
+    private Path selectedFile;
 
     // UI references
     private final Map<String, Node> screens = new LinkedHashMap<>();
     private final Map<String, ToggleButton> navButtons = new LinkedHashMap<>();
     private ComboBox<Contact> contactCombo;
     private Label recipientFp;
+    private Button sendButton;
+    private Label sendServiceStatus;
     private Label dropTitle;
     private Label dropSub;
     private GridPane contactsGrid;
+    // Identity and LAN status labels
+    private Label headerFingerprintValue;
+    private Label lanServiceStatusLabel;
+    private Label tcpStatusLabel;
+    private Circle tcpStatusDot;
+
+    /**
+     * Injects the transfer service provided by the application integration layer.
+     */
+    public void setTransferService(TransferService transferService) {
+        this.transferService = transferService;
+        updateSendAvailability();
+    }
+
+    private void updateRuntimeStatus() {
+
+        if (runtime != null && identity != null) {
+
+            headerFingerprintValue.setText(identity.fingerprint());
+
+            lanServiceStatusLabel.setText("Runtime running");
+            lanServiceStatusLabel.getStyleClass().setAll(
+                    "label", "text-emerald", "small");
+
+            tcpStatusLabel.setText(
+                    "Listening on port " + runtime.listeningPort());
+
+            tcpStatusLabel.getStyleClass().setAll(
+                    "label", "text-emerald", "tiny");
+
+            tcpStatusDot.setFill(Color.web("#34d399"));
+
+        } else {
+
+            headerFingerprintValue.setText("Not available");
+
+            lanServiceStatusLabel.setText("Runtime stopped");
+            lanServiceStatusLabel.getStyleClass().setAll(
+                    "label", "text-soft", "small");
+
+            tcpStatusLabel.setText("TCP listener stopped");
+            tcpStatusLabel.getStyleClass().setAll(
+                    "label", "text-soft", "tiny");
+
+            tcpStatusDot.setFill(Color.web("#94a3b8"));
+        }
+    }
+
+    private void startTransferRuntime(Identity loadedIdentity)
+            throws NetworkException {
+
+        if (runtime != null) {
+            runtime.close();
+            runtime = null;
+            transferService = null;
+        }
+
+        TransferHistoryListener historyListener = new TransferHistoryListener(historyRepository);
+
+        runtime = TransferRuntime.start(
+                config.getNetworkPort(),
+                loadedIdentity,
+                contactService,
+                new NetworkServiceImp(),
+                new TransferPayloadCodec(),
+                List.of(historyListener, transferUiListener));
+
+        identity = loadedIdentity;
+        setTransferService(runtime.service());
+
+        LOGGER.info("Transfer runtime started on port "
+                + runtime.listeningPort());
+    }
 
     // ============================================================ application
     @Override
@@ -228,6 +350,8 @@ public class MainApp extends Application {
 
             // 4. Charger les contacts depuis SQLite
             contacts.setAll(contactService.list());
+            historyRepository = new TransferRecordRepository(database);
+            reloadHistory();
             LOGGER.info("Database initialized successfully.");
 
         } catch (SQLException e) {
@@ -256,6 +380,60 @@ public class MainApp extends Application {
         LOGGER.info("Application started successfully.");
     }
 
+    /**
+     * Releases the transfer listener when the JavaFX application closes.
+     */
+    @Override
+    public void stop() {
+        if (runtime != null) {
+            runtime.close();
+            runtime = null;
+            transferService = null;
+            LOGGER.info("Transfer runtime stopped.");
+        }
+
+        LOGGER.info("Application stopped.");
+    }
+
+    private void dispatchTransferSnapshot(TransferSnapshot snapshot) {
+        Platform.runLater(() -> updateTransferFromSnapshot(snapshot));
+    }
+
+    private void updateTransferFromSnapshot(TransferSnapshot snapshot) {
+
+        String transferId = snapshot.id().toString();
+
+        TransferItem existing = transfers.stream()
+                .filter(item -> item.id.equals(transferId))
+                .findFirst()
+                .orElse(null);
+
+        if (existing != null) {
+            existing.updateFromSnapshot(snapshot);
+            return;
+        }
+
+        Contact contact = snapshot.contactId() == null
+                ? null
+                : contacts.stream()
+                        .filter(c -> c.id() == snapshot.contactId())
+                        .findFirst()
+                        .orElse(null);
+
+        String contactAlias = contact != null
+                ? contact.alias()
+                : "Unknown or deleted contact";
+
+        String contactFingerprint = contact != null
+                ? contact.fingerprint()
+                : "--";
+
+        transfers.add(new TransferItem(
+                snapshot,
+                contactAlias,
+                contactFingerprint));
+    }
+
     private void addCss(Scene scene) {
         scene.getStylesheets().add(getClass().getResource("app.css").toExternalForm());
     }
@@ -273,11 +451,6 @@ public class MainApp extends Application {
         tile.setMaxSize(32, 32);
 
         Label title = lbl("Encrypted LAN File Transfer", "app-title");
-        Label stack = badge("JavaFX 21 + MVVM", "indigo");
-
-        Button simulate = new Button("Simulate Incoming LAN File");
-        simulate.getStyleClass().addAll("btn", "btn-amber");
-        simulate.setOnAction(e -> simulateIncoming());
 
         Region spacer = new Region();
         HBox.setHgrow(spacer, Priority.ALWAYS);
@@ -286,12 +459,21 @@ public class MainApp extends Application {
         HBox socket = pill(dot, lbl("Configured port:", "muted", "small"),
                 lbl(String.valueOf(config.getNetworkPort()), "mono", "text-slate", "small"));
 
-        Label fpValue = lbl("SHA256:7f4a...9b12", "mono", "text-indigo", "small");
-        fpValue.setStyle("-fx-font-weight: bold;");
-        HBox fp = pill(icon(I_KEY, "#818cf8", 14), lbl("My Fingerprint:", "muted", "small"), fpValue);
-        Tooltip.install(fp, new Tooltip("Your RSA-3072 Public Key SHA-256 Fingerprint"));
+        headerFingerprintValue = lbl(
+                "Not available", "mono", "text-indigo", "small");
 
-        bar.getChildren().addAll(tile, title, stack, simulate, spacer, socket, fp);
+        headerFingerprintValue.setStyle("-fx-font-weight: bold;");
+
+        HBox fp = pill(
+                icon(I_KEY, "#818cf8", 14),
+                lbl("My Fingerprint:", "muted", "small"),
+                headerFingerprintValue);
+
+        Tooltip.install(
+                fp,
+                new Tooltip("SHA-256 fingerprint of the local identity."));
+
+        bar.getChildren().addAll(tile, title, spacer, socket, fp);
         return bar;
     }
 
@@ -327,6 +509,7 @@ public class MainApp extends Application {
         ToggleButton bContacts = navItem(group, "contacts", "Known Contacts", I_CONTACTS, "#22d3ee", contactsBadge);
 
         ToggleButton bHistory = navItem(group, "history", "Transfer History", I_HISTORY, "#fbbf24", null);
+        ToggleButton bSettings = navItem(group, "settings", "Settings / Identity", I_SHIELD, "#a78bfa", null);
 
         // Always keep one item selected + switch screen
         group.selectedToggleProperty().addListener((obs, old, now) -> {
@@ -343,17 +526,26 @@ public class MainApp extends Application {
 
         VBox security = new VBox(8);
         security.getStyleClass().add("security-box");
+
+        lanServiceStatusLabel = lbl(
+                "Integration pending", "text-soft", "small");
+
         security.getChildren().addAll(
-                kvRow("Cipher Suite:", "AES-256-GCM", "text-emerald"),
-                kvRow("Key Wrapping:", "RSA-OAEP 3072", "text-indigo"),
-                kvRow("Auth Signature:", "SHA256withRSA", "text-cyan"));
-        Circle ok = new Circle(3, Color.web("#94a3b8"));
-        HBox listener = new HBox(6, ok, lbl("Peer listener not started", "text-soft", "tiny"));
+                lbl("LAN service", "card-title"),
+                lanServiceStatusLabel);
+
+        tcpStatusDot = new Circle(3, Color.web("#94a3b8"));
+
+        tcpStatusLabel = lbl(
+                "TCP status unavailable", "text-soft", "tiny");
+
+        HBox listener = new HBox(6, tcpStatusDot, tcpStatusLabel);
         listener.setAlignment(Pos.CENTER_LEFT);
         listener.getStyleClass().add("divider");
+
         security.getChildren().add(listener);
 
-        side.getChildren().addAll(navLabel, bSend, bTransfers, bContacts, bHistory, grow, security);
+        side.getChildren().addAll(navLabel, bSend, bTransfers, bContacts, bHistory, bSettings, grow, security);
         return side;
     }
 
@@ -381,14 +573,6 @@ public class MainApp extends Application {
         return btn;
     }
 
-    private HBox kvRow(String k, String v, String valueClass) {
-        Region sp = new Region();
-        HBox.setHgrow(sp, Priority.ALWAYS);
-        HBox row = new HBox(lbl(k, "muted", "small"), sp, lbl(v, "mono", valueClass, "small"));
-        row.setAlignment(Pos.CENTER_LEFT);
-        return row;
-    }
-
     // ================================================================= center
     private Node buildCenter() {
         StackPane center = new StackPane();
@@ -396,6 +580,7 @@ public class MainApp extends Application {
         screens.put("transfers", buildTransfersScreen());
         screens.put("contacts", buildContactsScreen());
         screens.put("history", buildHistoryScreen());
+        screens.put("settings", buildSettingsScreen());
         center.getChildren().addAll(screens.values());
         screens.values().forEach(n -> {
             n.setVisible(false);
@@ -405,6 +590,13 @@ public class MainApp extends Application {
     }
 
     private void showScreen(String key) {
+        if ("history".equals(key)) {
+            try {
+                reloadHistory();
+            } catch (SQLException ex) {
+                showHistoryError("Unable to load transfer history", ex);
+            }
+        }
         screens.forEach((k, node) -> {
             boolean on = k.equals(key);
             node.setVisible(on);
@@ -452,7 +644,7 @@ public class MainApp extends Application {
     private Node buildSendScreen() {
         VBox box = new VBox(20);
         box.getChildren().add(header("Send Encrypted File", "F02 \u2022 F03", "indigo",
-                "Select a destination contact and payload. Data is framed in 64 KiB chunks with a fresh AES-GCM session key."));
+                "Select a destination contact and file. LAN transmission is not yet available."));
 
         // Drop zone
         VBox drop = new VBox(8);
@@ -465,7 +657,7 @@ public class MainApp extends Application {
         dropIcon.setMaxSize(48, 48);
         dropTitle = lbl("Drag and drop file here, or click to browse disk", "text-slate");
         dropTitle.setStyle("-fx-font-size: 14px; -fx-font-weight: bold;");
-        dropSub = lbl("Chunked streaming handles files from 100 KB to 50+ GB without heap memory blowup", "text-soft",
+        dropSub = lbl("Select a local file to prepare a future transfer.", "text-soft",
                 "small");
         dropSub.setWrapText(true);
         drop.getChildren().addAll(dropIcon, dropTitle, dropSub);
@@ -473,7 +665,7 @@ public class MainApp extends Application {
         drop.setOnMouseClicked(e -> {
             File f = new FileChooser().showOpenDialog(stage);
             if (f != null)
-                fileSelected(f.getName(), f.length());
+                fileSelected(f);
         });
         drop.setOnDragOver(e -> {
             if (e.getDragboard().hasFiles())
@@ -485,7 +677,7 @@ public class MainApp extends Application {
             boolean ok = db.hasFiles() && !db.getFiles().isEmpty();
             if (ok) {
                 File f = db.getFiles().get(0);
-                fileSelected(f.getName(), f.length());
+                fileSelected(f);
             }
             e.setDropCompleted(ok);
             e.consume();
@@ -535,11 +727,11 @@ public class MainApp extends Application {
 
         VBox contactCard = card(lbl("Destination Contact (Peer)", "card-title"), contactCombo, recipientFp);
 
-        // Security card
-        VBox securityCard = card(lbl("Transfer Security Guarantee", "card-title"),
-                checkRow("Fresh ephemeral 256-bit AES key wrapped via RSA-OAEP"),
-                checkRow("TransferHeader signed with local RSA Private Key"),
-                checkRow("Associated Data (AAD) prevents chunk reordering"));
+        // Report integration status without claiming unverified security guarantees.
+        Label securityNote = lbl("Encrypted LAN transfers are not available yet. "
+                + "End-to-end security validation is pending.", "text-soft", "small");
+        securityNote.setWrapText(true);
+        VBox securityCard = card(lbl("Transfer security", "card-title"), securityNote);
 
         HBox grid = new HBox(16, contactCard, securityCard);
         for (VBox c : List.of(contactCard, securityCard)) {
@@ -549,33 +741,26 @@ public class MainApp extends Application {
         }
 
         // Actions
-        Button sample = new Button("Load Sample 480 MB Dataset");
-        sample.getStyleClass().addAll("btn", "btn-secondary");
-        sample.setOnAction(e -> fileSelected("large_lan_dataset_480mb.raw", 480L * 1024 * 1024));
+        sendButton = new Button("Transmit Over LAN");
+        sendButton.getStyleClass().addAll("btn", "btn-primary");
+        sendButton.setGraphic(icon(I_ARROW, "#ffffff", 16));
+        sendButton.setContentDisplay(ContentDisplay.RIGHT);
+        sendButton.setGraphicTextGap(8);
+        sendButton.setOnAction(e -> startTransfer());
 
-        Button start = new Button("Transmit Over LAN");
-        start.getStyleClass().addAll("btn", "btn-primary");
-        start.setGraphic(icon(I_ARROW, "#ffffff", 16));
-        start.setContentDisplay(ContentDisplay.RIGHT);
-        start.setGraphicTextGap(8);
-        start.setOnAction(e -> startTransfer());
+        sendServiceStatus = lbl(
+                "LAN transfer service not yet available",
+                "muted",
+                "small");
 
-        HBox actions = new HBox(12, sample, start);
+        updateSendAvailability();
+
+        HBox actions = new HBox(12, sendServiceStatus, sendButton);
         actions.setAlignment(Pos.CENTER_RIGHT);
         actions.setPadding(new Insets(8, 0, 0, 0));
 
         box.getChildren().addAll(drop, grid, actions);
         return scrollable(box, 900);
-    }
-
-    private HBox checkRow(String text) {
-        Label check = lbl("\u2713", "text-emerald");
-        check.setStyle("-fx-font-weight: bold;");
-        Label l = lbl(text, "text-soft", "small");
-        l.setWrapText(true);
-        HBox row = new HBox(6, check, l);
-        row.setAlignment(Pos.TOP_LEFT);
-        return row;
     }
 
     private VBox card(Node... children) {
@@ -584,104 +769,301 @@ public class MainApp extends Application {
         return v;
     }
 
-    private void fileSelected(String name, long size) {
-        selectedFileName = name;
-        selectedFileSize = size;
+    private void fileSelected(File file) {
+        selectedFile = file.toPath();
+        String name = file.getName();
+        long size = file.length();
         dropTitle.setText("Selected: " + name);
         dropTitle.getStyleClass().setAll("label", "text-emerald");
-        dropSub.setText(String.format(Locale.ROOT, "%.2f MB \u2022 Ready for AES-GCM encryption", size / 1048576.0));
+        dropSub.setText(String.format(Locale.ROOT, "%.2f MB \u2022 File selected", size / 1048576.0));
     }
 
-    private void startTransfer() {
-        Contact c = contactCombo.getValue();
-
-        if (c == null) {
-            Alert alert = new Alert(Alert.AlertType.WARNING);
-            alert.setTitle("No Contact Selected");
-            alert.setHeaderText("No destination contact");
-            alert.setContentText("Please add a contact before starting a transfer.");
-            alert.showAndWait();
+    private void updateSendAvailability() {
+        if (sendButton == null || sendServiceStatus == null) {
             return;
         }
 
-        transfers.add(0, new TransferItem(
-                "trn-" + (int) (Math.random() * 9000 + 1000),
-                Direction.SEND,
-                c.alias(),
-                c.fingerprint(),
-                selectedFileName,
-                selectedFileSize,
-                0,
-                12 + Math.random() * 6));
+        Runnable update = () -> {
+            boolean available = transferService != null;
 
-        selectScreen("transfers");
+            sendButton.setDisable(!available);
+
+            sendServiceStatus.setText(
+                    available
+                            ? "Transfer service connected"
+                            : "LAN transfer service not yet available");
+        };
+
+        if (Platform.isFxApplicationThread()) {
+            update.run();
+        } else {
+            Platform.runLater(update);
+        }
+    }
+
+    private void startTransfer() {
+        if (selectedFile == null) {
+            showTransferStartError(
+                    "No file selected",
+                    "Please select a file before starting the transfer.");
+            return;
+        }
+
+        if (!java.nio.file.Files.isRegularFile(selectedFile)
+                || !java.nio.file.Files.isReadable(selectedFile)) {
+            showTransferStartError(
+                    "Invalid file",
+                    "The selected file does not exist or cannot be read.");
+            return;
+        }
+
+        Contact contact = contactCombo.getSelectionModel().getSelectedItem();
+
+        if (contact == null) {
+            showTransferStartError(
+                    "No recipient selected",
+                    "Please select a destination contact.");
+            return;
+        }
+
+        TransferService service = transferService;
+
+        if (service == null) {
+            showTransferStartError(
+                    "Transfer service unavailable",
+                    "The LAN transfer service has not been integrated yet.");
+            return;
+        }
+
+        // Capturer les valeurs avant de quitter le thread JavaFX.
+        Path fileToSend = selectedFile;
+        long contactId = contact.id();
+        String contactAlias = contact.alias();
+
+        Task<Transfer> task = new Task<>() {
+            @Override
+            protected Transfer call() {
+                return service.sendFile(fileToSend, contactId);
+            }
+        };
+
+        sendButton.setDisable(true);
+
+        task.setOnSucceeded(event -> {
+            Transfer transfer = task.getValue();
+
+            if (transfer != null) {
+                // Évite une deuxième ligne si l'événement PENDING
+                // a déjà été reçu par le listener M7.
+                updateTransferFromSnapshot(transfer.uiSnapshot());
+            }
+
+            LOGGER.info(
+                    "Transfer request submitted for contact: " + contactAlias);
+
+            updateSendAvailability();
+        });
+
+        task.setOnFailed(event -> {
+            Throwable error = task.getException();
+
+            LOGGER.log(
+                    Level.WARNING,
+                    "Unable to start transfer.",
+                    error);
+
+            String message;
+
+            if (error instanceof ContactException) {
+                message = error.getMessage() == null
+                        ? "Unable to retrieve the selected contact."
+                        : error.getMessage();
+
+            } else if (error instanceof TransferException) {
+                message = error.getMessage() == null
+                        ? "The transfer could not be started."
+                        : error.getMessage();
+
+            } else {
+                message = error == null || error.getMessage() == null
+                        ? "An unexpected error occurred."
+                        : error.getMessage();
+            }
+
+            showTransferStartError(
+                    "Unable to start transfer",
+                    message);
+
+            updateSendAvailability();
+        });
+
+        Thread thread = new Thread(task, "send-transfer-task");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    private void showTransferStartError(String header, String message) {
+        Alert alert = new Alert(Alert.AlertType.ERROR);
+        alert.initOwner(stage);
+        alert.setTitle("Transfer Error");
+        alert.setHeaderText(header);
+        alert.setContentText(message);
+        alert.showAndWait();
+    }
+
+    private void acceptTransfer(TransferItem item) {
+        TransferService service = transferService;
+
+        if (service == null) {
+            showTransferStartError(
+                    "Transfer service unavailable",
+                    "The LAN transfer service is not available.");
+            return;
+        }
+
+        DirectoryChooser chooser = new DirectoryChooser();
+        chooser.setTitle("Choose destination folder");
+
+        File directory = chooser.showDialog(stage);
+
+        // L'utilisateur a annulé la sélection.
+        if (directory == null) {
+            return;
+        }
+
+        Path destination = directory.toPath();
+
+        // Vérifier le dossier avant de demander à M7 de commencer.
+        if (!java.nio.file.Files.isDirectory(destination)
+                || !java.nio.file.Files.isWritable(destination)) {
+
+            showTransferStartError(
+                    "Invalid destination",
+                    "Please choose an existing writable directory.");
+
+            return;
+        }
+
+        UUID transferId = UUID.fromString(item.id);
+
+        // Toujours utiliser une Task pour ne pas bloquer JavaFX,
+        // notamment si le dossier est un partage réseau.
+        Task<Void> task = new Task<>() {
+            @Override
+            protected Void call() {
+                service.acceptTransfer(transferId, destination);
+                return null;
+            }
+        };
+
+        task.setOnFailed(event -> {
+            Throwable error = task.getException();
+
+            LOGGER.log(
+                    Level.WARNING,
+                    "Unable to accept transfer " + transferId,
+                    error);
+
+            showTransferActionError(
+                    "Unable to accept transfer",
+                    error);
+        });
+
+        Thread thread = new Thread(task, "accept-transfer-task");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    private void rejectTransfer(TransferItem item) {
+        TransferService service = transferService;
+
+        if (service == null) {
+            return;
+        }
+
+        UUID transferId = UUID.fromString(item.id);
+
+        try {
+            service.rejectTransfer(transferId);
+
+        } catch (TransferException ex) {
+            LOGGER.log(
+                    Level.WARNING,
+                    "Unable to reject transfer " + transferId,
+                    ex);
+
+            showTransferActionError("Unable to reject transfer", ex);
+
+        } catch (RuntimeException ex) {
+            LOGGER.log(
+                    Level.SEVERE,
+                    "Unexpected error while rejecting transfer " + transferId,
+                    ex);
+
+            showTransferActionError("Unexpected transfer error", ex);
+        }
+    }
+
+    private void cancelTransfer(TransferItem item) {
+        TransferService service = transferService;
+
+        if (service == null) {
+            return;
+        }
+
+        UUID transferId = UUID.fromString(item.id);
+
+        try {
+            service.cancelTransfer(transferId);
+
+        } catch (TransferException ex) {
+            LOGGER.log(
+                    Level.WARNING,
+                    "Unable to cancel transfer " + transferId,
+                    ex);
+
+            showTransferActionError("Unable to cancel transfer", ex);
+
+        } catch (RuntimeException ex) {
+            LOGGER.log(
+                    Level.SEVERE,
+                    "Unexpected error while cancelling transfer " + transferId,
+                    ex);
+
+            showTransferActionError("Unexpected transfer error", ex);
+        }
+    }
+
+    private void showTransferActionError(String header, Throwable error) {
+        String message = error == null || error.getMessage() == null
+                ? "The requested transfer action could not be completed."
+                : error.getMessage();
+
+        showTransferStartError(header, message);
     }
 
     // ======================================================= SCREEN: TRANSFERS
     private Node buildTransfersScreen() {
-        Button spawn = new Button("+ Simulate Concurrent Transfer");
-        spawn.getStyleClass().addAll("btn", "btn-secondary");
-        spawn.setOnAction(e -> spawnTestTransfer());
-
-        HBox head = headerWithAction(header("Active File Transfers", "F12 \u2022 F13 Concurrent", "emerald",
-                "ExecutorService worker threads throttle UI updates via Platform.runLater (~10 Hz)."), spawn);
+        VBox head = header("Active File Transfers", "F12 \u2022 F13 Concurrent", "emerald",
+                "Real transfer activity will appear after the LAN service is integrated.");
 
         TableView<TransferItem> table = new TableView<>(transfers);
         table.setColumnResizePolicy(TableView.CONSTRAINED_RESIZE_POLICY_ALL_COLUMNS);
-        table.setPlaceholder(new Label("No active transfers in progress. Choose a file from the Send screen."));
+        table.setPlaceholder(new Label("No active transfers."));
         table.setFixedCellSize(56);
 
-        addCol(table, rowCol("DIR", DirCell::new), 0.08);
-        addCol(table, rowCol("FILE / SIZE", FileCell::new), 0.24);
-        addCol(table, rowCol("CONTACT", ContactCell::new), 0.18);
-        addCol(table, rowCol("PROGRESS / SPEED", ProgressCell::new), 0.28);
+        addCol(table, rowCol("DIR", DirCell::new), 0.07);
+        addCol(table, rowCol("FILE / SIZE", FileCell::new), 0.21);
+        addCol(table, rowCol("CONTACT", ContactCell::new), 0.16);
+        addCol(table, rowCol("PROGRESS / SPEED", ProgressCell::new), 0.24);
         addCol(table, rowCol("STATUS", StatusCell::new), 0.13);
-        addCol(table, rowCol("ACTIONS", ActionCell::new), 0.09);
+        addCol(table, rowCol("ACTIONS", ActionsCell::new), 0.19);
+        // Transfer actions will be connected to the real service in M7.
 
         VBox.setVgrow(table, Priority.ALWAYS); // <- stretch vertically
         VBox box = new VBox(16, head, table);
         box.setPadding(new Insets(24));
         return box;
-    }
-
-    private void spawnTestTransfer() {
-
-        // Vérifier qu'il existe au moins un contact
-        if (contacts.isEmpty()) {
-            Alert alert = new Alert(Alert.AlertType.WARNING);
-            alert.setTitle("No Contacts");
-            alert.setHeaderText("No contact available");
-            alert.setContentText("Please add a contact before simulating a transfer.");
-            alert.showAndWait();
-            return;
-        }
-
-        Contact c = contacts.get((int) (Math.random() * contacts.size()));
-
-        String[] names = {
-                "dataset_eval.bin",
-                "video_demo_1080p.mkv",
-                "disk_clone.img",
-                "weights.pt"
-        };
-
-        transfers.add(0, new TransferItem(
-                "trn-" + (int) (Math.random() * 9000 + 1000),
-                Math.random() > 0.5 ? Direction.SEND : Direction.RECEIVE,
-                c.alias(),
-                c.fingerprint(),
-                names[(int) (Math.random() * names.length)],
-                (long) ((80 + Math.random() * 300) * 1048576),
-                0,
-                9 + Math.random() * 8));
-    }
-
-    private void cancelTransfer(TransferItem t) {
-        if (t.getStatus() != TransferStatus.IN_PROGRESS)
-            return;
-        t.setStatus(TransferStatus.CANCELLED);
-        history.add(0, new HistoryRecord(t.direction, t.contactAlias, t.fileName,
-                fmtMb(t.fileSize) + " MB", TransferStatus.CANCELLED, "Just now"));
     }
 
     // --- Table cells bound to TransferItem properties (live updates) ---
@@ -793,12 +1175,12 @@ public class MainApp extends Application {
 
         @Override
         protected void refresh(TransferItem t) {
-            double p = Math.min(1.0, t.getBytesDone() / t.fileSize);
+            double p = t.fileSize == 0
+                    ? (t.getStatus() == TransferStatus.COMPLETED ? 1.0 : 0.0)
+                    : Math.min(1.0, t.getBytesDone() / t.fileSize);
             info.setText(String.format(Locale.ROOT, "%d%% (%s / %s MB)", Math.round(p * 100),
                     fmtMb(t.getBytesDone()), fmtMb(t.fileSize)));
-            speed.setText(t.getStatus() == TransferStatus.IN_PROGRESS
-                    ? String.format(Locale.ROOT, "%.1f MB/s", t.speedMBs)
-                    : "--");
+            speed.setText("--");
             bar.setProgress(p);
             if (t.getStatus() == TransferStatus.COMPLETED) {
                 if (!bar.getStyleClass().contains("done"))
@@ -823,32 +1205,58 @@ public class MainApp extends Application {
         }
     }
 
-    private class ActionCell extends RowCell {
-        private final Hyperlink cancel = new Hyperlink("Cancel");
-        private final Label dash = lbl("\u2014", "muted");
-        private final StackPane box = new StackPane(cancel, dash);
-        private TransferItem item;
+    private class ActionsCell extends RowCell {
 
-        ActionCell() {
-            cancel.getStyleClass().add("cancel");
-            cancel.setOnAction(e -> {
-                if (item != null)
-                    cancelTransfer(item);
-            });
-            box.setAlignment(Pos.CENTER_RIGHT);
-        }
+        private final HBox actions = new HBox(5);
 
         @Override
         protected Node build() {
-            return box;
+            actions.setAlignment(Pos.CENTER_LEFT);
+            return actions;
         }
 
         @Override
-        protected void refresh(TransferItem t) {
-            item = t;
-            boolean running = t.getStatus() == TransferStatus.IN_PROGRESS;
-            cancel.setVisible(running);
-            dash.setVisible(!running);
+        protected void refresh(TransferItem item) {
+            actions.getChildren().clear();
+
+            if (transferService == null) {
+                return;
+            }
+
+            TransferStatus status = item.getStatus();
+
+            if (item.direction == Direction.RECEIVE
+                    && status == TransferStatus.AWAITING_ACCEPT) {
+
+                Button accept = new Button("Accept");
+                accept.getStyleClass().addAll("btn", "btn-primary");
+                accept.setStyle("-fx-padding: 5 7;");
+
+                accept.setOnAction(event -> acceptTransfer(item));
+
+                Button reject = new Button("Reject");
+                reject.getStyleClass().addAll("btn", "btn-ghost");
+                reject.setStyle("-fx-padding: 5 7;");
+
+                reject.setOnAction(event -> rejectTransfer(item));
+
+                actions.getChildren().addAll(accept, reject);
+
+            } else if (item.direction == Direction.RECEIVE
+                    && status == TransferStatus.IN_PROGRESS
+                    || item.direction == Direction.SEND
+                            && (status == TransferStatus.PENDING
+                                    || status == TransferStatus.AWAITING_ACCEPT
+                                    || status == TransferStatus.IN_PROGRESS)) {
+
+                Button cancel = new Button("Cancel");
+                cancel.getStyleClass().addAll("btn", "btn-ghost");
+                cancel.setStyle("-fx-padding: 5 7;");
+
+                cancel.setOnAction(event -> cancelTransfer(item));
+
+                actions.getChildren().add(cancel);
+            }
         }
     }
 
@@ -957,9 +1365,9 @@ public class MainApp extends Application {
         Label fp = lbl(c.fingerprint(), "mono", "fp-box");
         fp.setMaxWidth(Double.MAX_VALUE);
 
-        Circle ok = new Circle(3, Color.web("#34d399"));
+        Circle ok = new Circle(3, Color.web("#94a3b8"));
         HBox reach = new HBox(
-                4, ok, lbl("Reachable", "text-emerald", "tiny"));
+                4, ok, lbl("Reachability unknown", "text-soft", "tiny"));
         reach.setAlignment(Pos.CENTER_LEFT);
 
         Hyperlink send = new Hyperlink("Send File \u2192");
@@ -1182,13 +1590,64 @@ public class MainApp extends Application {
     }
 
     // ========================================================= SCREEN: HISTORY
+    private void reloadHistory() throws SQLException {
+        List<HistoryRecord> rows = new java.util.ArrayList<>();
+        for (TransferRecord record : historyRepository.findAll()) {
+            String alias = record.contactId() == null ? "Unknown / deleted contact"
+                    : contacts.stream()
+                            .filter(c -> c.id() == record.contactId().longValue())
+                            .map(Contact::alias)
+                            .findFirst().orElse("Unknown / deleted contact");
+            rows.add(new HistoryRecord(
+                    Direction.valueOf(record.direction().name()),
+                    alias, record.fileName(), fmtMb(record.fileSize()) + " MB",
+                    TransferStatus.valueOf(record.status().name()),
+                    (record.completedAt() != null ? record.completedAt() : record.startedAt()).toString()));
+        }
+        history.setAll(rows);
+    }
+
+    private void showHistoryError(String message, SQLException ex) {
+        LOGGER.log(Level.WARNING, message, ex);
+        Alert alert = new Alert(Alert.AlertType.ERROR);
+        alert.initOwner(stage);
+        alert.setTitle("Transfer History Error");
+        alert.setHeaderText(message);
+        alert.setContentText("Please try again. See the application log for details.");
+        alert.showAndWait();
+    }
+
     private Node buildHistoryScreen() {
         Button clear = new Button("Clear History");
         clear.getStyleClass().addAll("btn", "btn-ghost-danger");
-        clear.setOnAction(e -> history.clear());
+        clear.disableProperty().bind(Bindings.isEmpty(history));
+        clear.setOnAction(e -> {
+            ButtonType clearHistory = new ButtonType("Clear History", ButtonBar.ButtonData.OK_DONE);
+            Alert confirmation = new Alert(Alert.AlertType.CONFIRMATION,
+                    "This action cannot be undone. Your contacts and transferred files will not be deleted.",
+                    ButtonType.CANCEL, clearHistory);
+            confirmation.setTitle("Clear History");
+            confirmation.setHeaderText("Clear all transfer history?");
+            confirmation.initOwner(clear.getScene().getWindow());
+
+            Button confirmButton = (Button) confirmation.getDialogPane().lookupButton(clearHistory);
+            Button cancelButton = (Button) confirmation.getDialogPane().lookupButton(ButtonType.CANCEL);
+            confirmButton.setDefaultButton(false);
+            cancelButton.setDefaultButton(true);
+
+            if (confirmation.showAndWait().filter(clearHistory::equals).isPresent()) {
+                try {
+                    int deleted = historyRepository.deleteAll();
+                    history.clear();
+                    LOGGER.info("Transfer history cleared: " + deleted + " persisted records.");
+                } catch (SQLException ex) {
+                    showHistoryError("Unable to clear transfer history", ex);
+                }
+            }
+        });
 
         HBox head = headerWithAction(header("Transfer Audit History", "F14 SQLite Store", "amber",
-                "Persisted TransferRecord entries written when state reaches terminal status."), clear);
+                "Persisted transfer records stored in SQLite."), clear);
 
         TableView<HistoryRecord> table = new TableView<>(history);
         table.setColumnResizePolicy(TableView.CONSTRAINED_RESIZE_POLICY_ALL_COLUMNS);
@@ -1234,6 +1693,165 @@ public class MainApp extends Application {
         return box;
     }
 
+    // ====================================================== SCREEN: SETTINGS
+    private Node buildSettingsScreen() {
+        VBox root = new VBox(16);
+        root.setPadding(new Insets(24));
+
+        Label title = lbl("Settings / Identity", "text-slate");
+        title.setStyle("-fx-font-size: 22px; -fx-font-weight: bold;");
+
+        Label subtitle = lbl(
+                "Manage your local identity and security information.",
+                "text-soft");
+
+        VBox identityCard = new VBox(12);
+        identityCard.getStyleClass().add("card");
+
+        Label sectionTitle = lbl("LOCAL IDENTITY", "section-label");
+
+        identityStatusLabel = lbl("Status: Not configured", "text-amber");
+        Label alias = lbl("Alias: Not loaded", "text-soft");
+
+        identityFingerprintLabel = lbl(
+                "SHA-256 Fingerprint: Not available", "text-soft");
+
+        identityPublicKeyLabel = lbl(
+                "Public Key: Not loaded", "text-soft");
+
+        Label information = lbl(
+                "Load an existing PKCS12 identity file (.p12 or .pfx).",
+                "text-soft");
+        information.setWrapText(true);
+
+        Button loadButton = new Button("Load Identity");
+        loadButton.setOnAction(event -> loadIdentity());
+
+        identityCard.getChildren().addAll(
+                sectionTitle,
+                identityStatusLabel,
+                alias,
+                identityFingerprintLabel,
+                identityPublicKeyLabel,
+                information,
+                loadButton);
+
+        root.getChildren().addAll(title, subtitle, identityCard);
+
+        return root;
+    }
+
+    private void loadIdentity() {
+
+        FileChooser fileChooser = new FileChooser();
+        fileChooser.setTitle("Select Identity File");
+
+        fileChooser.getExtensionFilters().add(
+                new FileChooser.ExtensionFilter(
+                        "PKCS12 Identity (*.p12, *.pfx)",
+                        "*.p12", "*.pfx"));
+
+        java.io.File selectedFile = fileChooser.showOpenDialog(null);
+
+        if (selectedFile == null) {
+            return;
+        }
+
+        PasswordField passwordField = new PasswordField();
+        passwordField.setPromptText("Identity password");
+
+        VBox content = new VBox(10);
+        content.getChildren().addAll(
+                new Label("Enter the identity password:"),
+                passwordField);
+
+        Dialog<ButtonType> dialog = new Dialog<>();
+        dialog.setTitle("Unlock Identity");
+        dialog.setHeaderText("Identity authentication");
+        dialog.getDialogPane().setContent(content);
+
+        ButtonType loadButton = new ButtonType(
+                "Load", ButtonBar.ButtonData.OK_DONE);
+
+        dialog.getDialogPane().getButtonTypes().addAll(
+                loadButton,
+                ButtonType.CANCEL);
+
+        Optional<ButtonType> result = dialog.showAndWait();
+
+        if (result.isEmpty() || result.get() != loadButton) {
+            passwordField.clear();
+            return;
+        }
+
+        char[] passphrase = passwordField.getText().toCharArray();
+        passwordField.clear();
+
+        try {
+            if (passphrase.length == 0) {
+                throw new IllegalArgumentException(
+                        "Password must not be empty.");
+            }
+
+            KeyPairManager keyPairManager = new KeyPairManager();
+
+            Identity loadedIdentity = keyPairManager.loadIdentity(
+                    selectedFile.toPath(),
+                    passphrase);
+
+            // Start the network runtime with the loaded identity.
+            startTransferRuntime(loadedIdentity);
+
+            updateRuntimeStatus();
+
+            // Save the selected file path after successful startup.
+            identityPath = selectedFile.toPath();
+
+            // Update the Settings screen.
+            identityStatusLabel.setText("Status: Configured");
+            identityStatusLabel.getStyleClass().setAll(
+                    "label", "text-emerald");
+
+            identityFingerprintLabel.setText(
+                    "SHA-256 Fingerprint: " + loadedIdentity.fingerprint());
+
+            identityPublicKeyLabel.setText(
+                    "Public Key: " + loadedIdentity.publicKey().getAlgorithm()
+                            + " / RSA-3072");
+
+            showIdentityAlert(
+                    Alert.AlertType.INFORMATION,
+                    "Identity loaded",
+                    "Identity loaded successfully.\n"
+                            + "Transfer runtime started on port "
+                            + runtime.listeningPort());
+
+        } catch (CryptoException | NetworkException
+                | IllegalArgumentException e) {
+
+            showIdentityAlert(
+                    Alert.AlertType.ERROR,
+                    "Identity loading failed",
+                    e.getMessage());
+
+        } finally {
+            Arrays.fill(passphrase, '\0');
+            passwordField.clear();
+        }
+    }
+
+    private void showIdentityAlert(
+            Alert.AlertType type,
+            String title,
+            String message) {
+
+        Alert alert = new Alert(type);
+        alert.setTitle(title);
+        alert.setHeaderText(title);
+        alert.setContentText(message);
+        alert.showAndWait();
+    }
+
     private TableColumn<HistoryRecord, HistoryRecord> histCol(String title,
             java.util.function.BiConsumer<TableCell<HistoryRecord, HistoryRecord>, HistoryRecord> renderer) {
         TableColumn<HistoryRecord, HistoryRecord> c = new TableColumn<>(title);
@@ -1257,123 +1875,9 @@ public class MainApp extends Application {
         HBox bar = new HBox(12);
         bar.getStyleClass().add("status-bar");
         bar.setAlignment(Pos.CENTER_LEFT);
-        Circle dot = new Circle(3, Color.web("#34d399"));
-        HBox pool = new HBox(6, dot, lbl("Thread Pool: 4 Active Workers", "text-soft", "small"));
-        pool.setAlignment(Pos.CENTER_LEFT);
-        Region sp = new Region();
-        HBox.setHgrow(sp, Priority.ALWAYS);
-        bar.getChildren().addAll(pool,
-                lbl("|", "muted", "small"),
-                lbl("DB: SQLite " + config.getDatabasePath().getFileName(), "text-soft", "small"),
-                sp,
-                lbl("UI Thread:", "text-soft", "small"),
-                lbl("Platform.runLater() OK", "mono", "text-emerald", "small"));
+        bar.getChildren().add(lbl("DB: SQLite " + config.getDatabasePath().getFileName(),
+                "text-soft", "small"));
         return bar;
-    }
-
-    // ============================================== incoming transfer (F11)
-    private void simulateIncoming() {
-        Contact sender = contacts.isEmpty() ? null : contacts.get(0);
-        if (sender == null)
-            return;
-        String file = "financial_audit_q3.xlsx";
-
-        boolean accepted = showIncomingDialog(sender, file, "28.5 MB");
-        if (accepted) {
-            transfers.add(0, new TransferItem("trn-recv-" + System.currentTimeMillis(), Direction.RECEIVE,
-                    sender.alias(), sender.fingerprint(), file, (long) (28.5 * 1048576), 0, 18.2));
-            selectScreen("transfers");
-        } else {
-            history.add(0, new HistoryRecord(Direction.RECEIVE, sender.alias(), file, "28.5 MB",
-                    TransferStatus.REJECTED, "Just now"));
-        }
-    }
-
-    private boolean showIncomingDialog(Contact sender, String file, String size) {
-        Stage d = new Stage();
-        d.initOwner(stage);
-        d.initModality(Modality.APPLICATION_MODAL);
-        d.setTitle("Incoming Encrypted LAN Transfer");
-        d.setResizable(false);
-        boolean[] accepted = { false };
-
-        StackPane tile = new StackPane(icon(I_WARN, "#fbbf24", 20));
-        tile.getStyleClass().add("warn-tile");
-        tile.setMinSize(40, 40);
-        tile.setPrefSize(40, 40);
-        tile.setMaxSize(40, 40);
-        VBox titles = new VBox(2, lbl("Incoming Encrypted LAN Transfer", "dialog-title"),
-                lbl("A peer has initiated a signed transfer request (F11).", "muted", "small"));
-        HBox head = new HBox(12, tile, titles);
-        head.setAlignment(Pos.TOP_LEFT);
-
-        HBox sig = new HBox(6, icon(I_SHIELD, "#34d399", 14),
-                lbl("Valid (Matches Known Contact)", "mono", "text-emerald", "small"));
-        sig.setAlignment(Pos.CENTER_RIGHT);
-        Region sigSp = new Region();
-        HBox.setHgrow(sigSp, Priority.ALWAYS);
-        HBox sigRow = new HBox(lbl("RSA Signature:", "muted", "small"), sigSp, sig);
-        sigRow.setAlignment(Pos.CENTER_LEFT);
-        sigRow.getStyleClass().add("divider");
-
-        VBox details = card(
-                kvRow("Sender:", sender.alias(), "text-slate"),
-                kvRow("Host IP:", sender.host() + ":" + sender.port(), "text-soft"),
-                kvRow("Requested File:", file, "text-indigo"),
-                kvRow("File Size:", size, "text-slate"),
-                sigRow);
-        details.setSpacing(8);
-
-        Label note = lbl("Chunks will be decrypted on-the-fly and written to temporary storage. "
-                + "If all AEAD tags verify, the file is moved to your Downloads folder.", "text-soft", "small");
-        note.setWrapText(true);
-
-        Button reject = new Button("Reject (Send REJECT Frame)");
-        reject.getStyleClass().addAll("btn", "btn-danger");
-        reject.setOnAction(e -> d.close());
-        Button accept = new Button("Accept & Decrypt");
-        accept.getStyleClass().addAll("btn", "btn-success");
-        accept.setOnAction(e -> {
-            accepted[0] = true;
-            d.close();
-        });
-        HBox buttons = new HBox(12, reject, accept);
-        buttons.setAlignment(Pos.CENTER_RIGHT);
-
-        VBox root = new VBox(16, head, details, note, buttons);
-        root.getStyleClass().add("dialog-root");
-        root.setPadding(new Insets(24));
-
-        Scene s = new Scene(root, 520, 400);
-        addCss(s);
-        d.setScene(s);
-        d.showAndWait();
-        return accepted[0];
-    }
-
-    // ================================================ background simulation
-    /**
-     * Stand-in for the ExecutorService workers; ticks every 400 ms on the FX
-     * thread.
-     */
-    private void startSimulation() {
-        Timeline sim = new Timeline(new KeyFrame(Duration.millis(400), e -> {
-            for (TransferItem t : List.copyOf(transfers)) {
-                if (t.getStatus() != TransferStatus.IN_PROGRESS)
-                    continue;
-                double next = t.getBytesDone() + (1.2 + Math.random() * 0.8) * 1048576;
-                if (next >= t.fileSize) {
-                    t.setBytesDone(t.fileSize);
-                    t.setStatus(TransferStatus.COMPLETED);
-                    history.add(0, new HistoryRecord(t.direction, t.contactAlias, t.fileName,
-                            fmtMb(t.fileSize) + " MB", TransferStatus.COMPLETED, "Just now"));
-                } else {
-                    t.setBytesDone(next);
-                }
-            }
-        }));
-        sim.setCycleCount(Animation.INDEFINITE);
-        sim.play();
     }
 
     // ================================================================ helpers
@@ -1408,10 +1912,6 @@ public class MainApp extends Application {
         Label l = new Label(text);
         l.getStyleClass().addAll(styleClasses);
         return l;
-    }
-
-    private static long mb(double megabytes) {
-        return (long) (megabytes * 1024 * 1024);
     }
 
     private static String fmtMb(double bytes) {
