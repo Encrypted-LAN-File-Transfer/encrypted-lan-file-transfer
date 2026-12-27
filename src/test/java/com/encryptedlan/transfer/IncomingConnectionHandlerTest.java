@@ -1,5 +1,7 @@
 package com.encryptedlan.transfer;
 
+import static com.encryptedlan.transfer.PayloadBytes.codeOf;
+import static com.encryptedlan.transfer.PayloadBytes.idBytes;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -25,12 +27,11 @@ import com.encryptedlan.transfer.protocol.FinalAckAuthenticator;
 import com.encryptedlan.transfer.protocol.TransferHeader;
 import com.encryptedlan.transfer.protocol.TransferHeaderAuthenticator;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.lang.reflect.Proxy;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
-import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.spec.MGF1ParameterSpec;
@@ -42,6 +43,7 @@ import java.util.Optional;
 import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.Callable;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
@@ -57,7 +59,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
-/** Real sockets on this computer and real crypto. Only the M2 codec and contacts are test doubles. */
+/** Real sockets on this computer and real crypto. Only the contacts are test doubles. */
 @Timeout(30)
 class IncomingConnectionHandlerTest {
 
@@ -103,7 +105,8 @@ class IncomingConnectionHandlerTest {
             public void onError(Transfer transfer, String message) {
             }
         });
-        handler = newHandler(service, IncomingConnectionHandler.DECISION_TIMEOUT);
+        handler = newHandler(service, IncomingConnectionHandler.DECISION_TIMEOUT,
+                IncomingConnectionHandler.STALL_TIMEOUT);
         receiverNetwork.startListening(0, handler::handle);
         port = receiverNetwork.getListeningPort();
     }
@@ -323,7 +326,7 @@ class IncomingConnectionHandlerTest {
 
     @Test
     void waitsForTheUserLongerThanTheSocketTimeout() throws Exception {
-        try (Sender peer = new Sender(10, sender, connectTo(handler, 100))) {
+        try (Sender peer = new Sender(10, sender, () -> connectTo(handler, 100))) {
             peer.offerAndWait();
             Thread.sleep(400);
             service.acceptTransfer(peer.id, folder);
@@ -336,7 +339,9 @@ class IncomingConnectionHandlerTest {
 
     @Test
     void failsWhenSenderStopsSendingAfterAcceptance() throws Exception {
-        try (Sender peer = new Sender(10, sender, connectTo(handler, 100))) {
+        IncomingConnectionHandler impatient =
+                newHandler(service, Duration.ofSeconds(20), Duration.ofMillis(300));
+        try (Sender peer = new Sender(10, sender, () -> connectTo(impatient, 100))) {
             peer.acceptInto(folder);
             awaitStatus(TransferStatus.FAILED);
         }
@@ -344,20 +349,83 @@ class IncomingConnectionHandlerTest {
     }
 
     @Test
+    void failsWhenAChunkArrivesTooSlowly() throws Exception {
+        IncomingConnectionHandler impatient =
+                newHandler(service, Duration.ofSeconds(20), Duration.ofMillis(400));
+        try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+             Socket client = new Socket(server.getInetAddress(), server.getLocalPort())) {
+            Socket accepted = server.accept();
+            accepted.setSoTimeout(100);
+            Sender peer = new Sender(10, sender, () -> {
+                impatient.handle(new PeerConnection(accepted));
+                return new PeerConnection(client);
+            });
+            peer.acceptInto(folder);
+
+            // One byte before each read timeout, so no read ever times out.
+            Thread slowChunk = new Thread(() -> sendSlowly(client, MessageType.FILE_CHUNK));
+            slowChunk.start();
+            awaitStatus(TransferStatus.FAILED);
+            assertTrue(slowChunk.isAlive(), "The transfer only ended with the slow message");
+            slowChunk.join();
+        }
+        assertOnlyFiles(0);
+    }
+
+    @Test
+    void closesConnectionWhenTheOfferArrivesTooSlowly() throws Exception {
+        IncomingConnectionHandler impatient =
+                newHandler(service, Duration.ofSeconds(20), Duration.ofMillis(400));
+        try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+             Socket client = new Socket(server.getInetAddress(), server.getLocalPort())) {
+            Socket accepted = server.accept();
+            accepted.setSoTimeout(100);
+            impatient.handle(new PeerConnection(accepted));
+            Thread slowOffer = new Thread(() -> sendSlowly(client, MessageType.TRANSFER_OFFER));
+            slowOffer.start();
+            waitUntil(() -> impatient.openConnections() == 0);
+            assertTrue(slowOffer.isAlive(), "The connection only closed with the slow message");
+            slowOffer.join();
+        }
+        assertTrue(events.isEmpty());
+    }
+
+    /** Sends the start of a long frame, one byte at a time, for at most five seconds. */
+    private static void sendSlowly(Socket socket, MessageType type) {
+        try {
+            OutputStream output = socket.getOutputStream();
+            output.write(type.getCode());
+            output.write(new byte[] {0, 0, 4, 0});
+            for (int i = 0; i < 500; i++) {
+                output.write(0);
+                Thread.sleep(10);
+            }
+        } catch (IOException closed) {
+            // Expected: the receiver closed the connection.
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    @Test
     void failsWhenTheUserNeverDecides() throws Exception {
-        IncomingConnectionHandler impatient = newHandler(service, Duration.ofMillis(250));
-        try (Sender peer = new Sender(10, sender, connectTo(impatient, 100))) {
+        IncomingConnectionHandler impatient =
+                newHandler(service, Duration.ofMillis(250), Duration.ofSeconds(20));
+        try (Sender peer = new Sender(10, sender, () -> connectTo(impatient, 100))) {
             peer.offerAndWait();
             awaitStatus(TransferStatus.FAILED);
             waitUntil(() -> impatient.openConnections() == 0);
         }
     }
 
-    private static IncomingConnectionHandler newHandler(TransferServiceImpl service, Duration timeout) {
+    private static IncomingConnectionHandler newHandler(TransferServiceImpl service,
+                                                       Duration decisionTimeout,
+                                                       Duration stallTimeout) {
         IncomingOfferVerifier verifier = new IncomingOfferVerifier(contacts(), recipient,
                 new TransferReplayGuard(Clock.systemUTC(), Duration.ofMinutes(5), 100),
                 new CryptoServiceImpl());
-        return new IncomingConnectionHandler(service, verifier, new TestCodec(), timeout);
+        return new IncomingConnectionHandler(service, verifier, new TransferPayloadCodec(),
+                decisionTimeout, stallTimeout);
     }
 
     /** Only the lookup used by the handler answers. The sender is the only contact. */
@@ -409,19 +477,10 @@ class IncomingConnectionHandlerTest {
         }
     }
 
-    private static byte[] idBytes(UUID id) {
-        return ByteBuffer.allocate(16).putLong(id.getMostSignificantBits())
-                .putLong(id.getLeastSignificantBits()).array();
-    }
-
-    private static int codeOf(byte[] payload) {
-        return ByteBuffer.wrap(payload).getInt(16);
-    }
-
     /** The other computer: signs, encrypts and sends a file. */
     private final class Sender implements AutoCloseable {
         private final UUID id = UUID.randomUUID();
-        private final TestCodec codec = new TestCodec();
+        private final TransferPayloadCodec codec = new TransferPayloadCodec();
         private final CryptoServiceImpl crypto = new CryptoServiceImpl();
         private final byte[] content;
         private final byte[] offer;
@@ -433,11 +492,11 @@ class IncomingConnectionHandlerTest {
         }
 
         private Sender(int size, Identity identity) throws Exception {
-            this(size, identity, senderNetwork.connect("127.0.0.1", port));
+            this(size, identity, () -> senderNetwork.connect("127.0.0.1", port));
         }
 
-        private Sender(int size, Identity identity, PeerConnection connection) throws Exception {
-            this.connection = connection;
+        private Sender(int size, Identity identity, Callable<PeerConnection> connect)
+                throws Exception {
             content = new byte[size];
             new Random(size).nextBytes(content);
             SecretKey key = new SessionKey().getKey();
@@ -450,6 +509,7 @@ class IncomingConnectionHandlerTest {
             offer = TransferHeaderAuthenticator.sign(header, identity);
             ack = FinalAckAuthenticator.forSender(header, key);
             crypto.initContext(id, key, header.noncePrefix(), size, CHUNK);
+            connection = connect.call();
         }
 
         private void send(MessageType type, byte[] payload) throws NetworkException {
@@ -484,8 +544,7 @@ class IncomingConnectionHandlerTest {
             int start = index * CHUNK;
             byte[] encrypted = crypto.encryptChunk(id, index,
                     Arrays.copyOfRange(content, start, Math.min(start + CHUNK, content.length)));
-            return ByteBuffer.allocate(20 + encrypted.length).put(idBytes(id)).putInt(index)
-                    .put(encrypted).array();
+            return codec.encodeChunk(id, index, encrypted);
         }
 
         private void sendChunk(int index) throws Exception {
@@ -503,58 +562,6 @@ class IncomingConnectionHandlerTest {
             ack.close();
             crypto.removeContext(id);
             connection.close();
-        }
-    }
-
-    /** The formats agreed in issue #63. To be replaced by the M2 codecs. */
-    private static final class TestCodec implements ReceivePayloadCodec {
-        @Override
-        public byte[] encodeAccept(UUID id) {
-            return idBytes(id);
-        }
-
-        @Override
-        public byte[] encodeReject(UUID id, int reasonCode) {
-            return ByteBuffer.allocate(20).put(idBytes(id)).putInt(reasonCode).array();
-        }
-
-        @Override
-        public byte[] encodeError(UUID id, int errorCode, String message) {
-            byte[] text = message.getBytes(StandardCharsets.UTF_8);
-            return ByteBuffer.allocate(24 + text.length).put(idBytes(id)).putInt(errorCode)
-                    .putInt(text.length).put(text).array();
-        }
-
-        @Override
-        public FileChunk decodeChunk(byte[] payload) throws IOException {
-            require(payload.length > 36);
-            ByteBuffer buffer = ByteBuffer.wrap(payload);
-            UUID id = new UUID(buffer.getLong(), buffer.getLong());
-            int index = buffer.getInt();
-            return new FileChunk(id, index, Arrays.copyOfRange(payload, 20, payload.length));
-        }
-
-        @Override
-        public UUID decodeComplete(byte[] payload) throws IOException {
-            require(payload.length == 16);
-            ByteBuffer buffer = ByteBuffer.wrap(payload);
-            return new UUID(buffer.getLong(), buffer.getLong());
-        }
-
-        @Override
-        public TransferError decodeError(byte[] payload) throws IOException {
-            require(payload.length >= 24);
-            ByteBuffer buffer = ByteBuffer.wrap(payload);
-            UUID id = new UUID(buffer.getLong(), buffer.getLong());
-            int code = buffer.getInt();
-            require(code >= 1 && code <= 4 && buffer.getInt() == buffer.remaining());
-            return new TransferError(id, code);
-        }
-
-        private static void require(boolean valid) throws IOException {
-            if (!valid) {
-                throw new IOException("Invalid payload");
-            }
         }
     }
 }

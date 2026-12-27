@@ -28,9 +28,9 @@ dépendance inverse de Crypto vers le réseau ou le transfert.
 « Implémenté et testé » ne signifie pas encore « relu, approuvé et fusionné ».
 La définition de fin du plan d'équipe demande également ces validations. #39 est
 maintenant fusionnée dans `develop` ; les accords M2/M3/M4/M7 sont référencés dans
-le contrat. Sur la base `226a41d` inspectée le 27 décembre, #48 (historique), #66
-(codecs M2) et #64 (réception réseau) sont aussi fusionnées. L'envoi réseau #65
-reste une PR distincte ; le wiring JavaFX n'est pas validé par ces fusions.
+le contrat. Sur la base `f3527b2` inspectée le 27 décembre, #48 (historique), #66
+(codecs M2), #64 (réception réseau) et #65 (envoi réseau) sont aussi fusionnées.
+Le wiring JavaFX n'est pas validé par ces fusions.
 
 ## 2. Les concepts à expliquer pendant la présentation
 
@@ -194,11 +194,11 @@ suites M7 utilisent déjà le vrai codec, sans adaptation temporaire. Le conflit
 Ce banc ne valide pas le wiring JavaFX, la
 persistance réelle des contacts/historiques ni un transfert entre deux ordinateurs.
 
-Après intégration de `develop` à `226a41d` dans la branche M3, `mvn -B verify`
-réussit également : **532 tests, aucun échec ni erreur, 2 tests de liens symboliques
+Après intégration de `develop` à `f3527b2` dans la branche M3, `mvn -B clean verify`
+réussit également : **575 tests, aucun échec ni erreur, 2 tests de liens symboliques
 ignorés sous Windows**. Cette vérification inclut les tests M2, la réception M7
-et les tests de persistance SQLite ; l'envoi non encore fusionné reste couvert
-séparément par le banc combiné ci-dessus.
+et l'envoi M7 ainsi que les tests de persistance SQLite. Elle ne remplace pas
+l'essai de l'application JavaFX entre deux ordinateurs.
 
 ## 5. Revue M3 et points restant à coordonner
 
@@ -220,14 +220,14 @@ séparément par le banc combiné ci-dessus.
   classes M4 n'ont pas été modifiées pendant cet audit.
 - **M2/M4/M7, #59/#63** : formats Crypto et cycle de vie v1 approuvés. Les codecs M2
   et la réception partielle sont fusionnés via #66 ; le conflit documentaire est
-  résolu et le contrôle combiné passe. Restent la fin de l'envoi #65, le wiring
+  résolu et le contrôle combiné passe. L'envoi #65 est fusionné ; restent le wiring
   de l'application et les quotas. La v1 accepte un cache anti-rejeu non
   persistant et n'ajoute pas de hash du fichier complet.
 - **M5/M6** : fournir la création initiale du certificat/PKCS12, les chemins et
   l'écran de passphrase. `saveIdentity` exige un certificat X.509 correspondant
   et ne le fabrique pas. Aucun mot de passe ne doit figurer dans les logs.
-- **M7** : la réception réseau #64 est fusionnée et le contrôle avec le vrai
-  codec M2 passe. La finalisation de #65, le wiring et un essai avec deux
+- **M7** : la réception #64 et l'envoi #65 sont fusionnés et le contrôle avec le
+  vrai codec M2 passe. Le wiring et un essai avec deux
   instances de l'application restent à terminer avec les propriétaires.
 
 Ne pas journaliser de clés, passphrases ou données de fichier. Les valeurs de

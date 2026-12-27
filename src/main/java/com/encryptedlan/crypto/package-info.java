@@ -93,9 +93,10 @@
  * {@code com.encryptedlan.transfer.protocol} implement the approved v1 signed-header
  * codec/authenticator and final ACK authenticator. Their tests use framed
  * in-memory messages, pinned peer keys, replay checks, the shared M4 facade and
- * M7 publication. M7's separate draft adapters in PRs #64/#65 use these primitives
- * with real connections; production payload codecs and application wiring still
- * need integration. Passing primitive tests alone does not validate that wiring.
+ * M7 publication. M7's adapters from PRs #64/#65 and M2's payload codec from #66
+ * are merged into develop and use these primitives with real connections.
+ * Application wiring still needs validation; primitive tests alone do not
+ * validate that wiring.
  *
  * <h2>Request timestamp and replay protection</h2>
  * {@link com.encryptedlan.crypto.TransferReplayGuard} checks an already verified

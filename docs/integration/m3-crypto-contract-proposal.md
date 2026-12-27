@@ -16,9 +16,9 @@ The implementation is in `com.encryptedlan.transfer.protocol`, merged into
 - [M4: formats and Crypto parameters](https://github.com/Encrypted-LAN-File-Transfer/encrypted-lan-file-transfer/issues/63#issuecomment-8122570422).
 
 Approval of these bytes does not mean the full application is wired. On inspected
-develop baseline `226a41d`, M7's receive adapter #64 and M2's production codec /
-partial-frame correction #66 are merged. Outgoing adapter #65 remains separate;
-application wiring is still pending. No M2/M4/M7 implementation is
+develop baseline `f3527b2`, M7's receive/send adapters #64/#65 and M2's production
+codec / partial-frame correction #66 are merged. Application wiring is still
+pending. No M2/M4/M7 implementation is
 changed by this documentation update.
 
 ## Scope of the v1 agreement
@@ -240,7 +240,7 @@ not cryptographic proof and must not authorize sender success or file publicatio
 | #39 / #47 | #39 merged; retain the single shared M4 facade and original authorship |
 | #60 / #61 | Both merged into develop; local receive service is available |
 | #54 / #55 / #56 | Unicode, receive-termination checks and lifecycle documentation merged |
-| #64 / #65 | Receive adapter #64 merged; outgoing adapter #65 and application wiring remain separate |
+| #64 / #65 | Receive/send adapters merged; validate application wiring and a two-computer transfer |
 | #63 / #66 M1/M2 | Payload codec and partial-frame fix merged; protocol document conflict resolved |
 | #57 / #58 | M7/M5/M6 finalize contact ID API and callback/thread ownership |
 | #48 / #49 | #48 merged; validate automatic history registration during real application transfers |
