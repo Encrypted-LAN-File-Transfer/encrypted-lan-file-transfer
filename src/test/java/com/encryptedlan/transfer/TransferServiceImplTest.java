@@ -18,6 +18,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -299,6 +301,55 @@ class TransferServiceImplTest {
         assertEquals(0, fileCount());
         assertThrows(TransferException.class, () -> service.registerOffer(newOffer(1)));
         assertThrows(TransferException.class, () -> service.cancelTransfer(receiving));
+    }
+
+    @Test
+    void closeWaitsForTheLastEventsOfATransferThatIsEnding() throws Exception {
+        try (ClosingExecutor executor = new ClosingExecutor()) {
+            TransferServiceImpl closing = new TransferServiceImpl(executor);
+            Recorder closingEvents = new Recorder();
+            closing.addListener(closingEvents);
+            Transfer transfer = newOffer(1);
+            closing.registerOffer(transfer);
+
+            executor.closeDuringNextEvent(closing::close);
+            closing.failTransfer(transfer.getId(), "The connection was lost");
+
+            executor.closer.join();
+            assertEquals(List.of("AWAITING_ACCEPT 0", "FAILED 0", "error FAILED"),
+                    closingEvents.received);
+        }
+    }
+
+    /** Lets another thread try to close the service just before an event is queued. */
+    private static final class ClosingExecutor extends ThreadPoolExecutor {
+        private volatile Runnable close;
+        private Thread closer;
+
+        private ClosingExecutor() {
+            super(1, 1, 0, TimeUnit.SECONDS, new LinkedBlockingQueue<>());
+        }
+
+        private void closeDuringNextEvent(Runnable action) {
+            close = action;
+        }
+
+        @Override
+        public void execute(Runnable task) {
+            Runnable action = close;
+            if (action != null) {
+                close = null;
+                closer = new Thread(action);
+                closer.start();
+                try {
+                    // Long enough for close() to finish if nothing makes it wait.
+                    closer.join(500);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            super.execute(task);
+        }
     }
 
     private UUID offer(long size) {

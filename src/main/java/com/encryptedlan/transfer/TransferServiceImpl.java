@@ -404,15 +404,22 @@ public final class TransferServiceImpl implements TransferService, AutoCloseable
     }
 
     private void finished(Entry entry) {
-        transfers.remove(entry.transfer.getId(), entry);
-        queueStatus(entry.transfer);
-        entry.peer.ended(entry.transfer.getStatus(), closed);
+        end(entry, null);
+    }
+
+    private void end(Entry entry, String errorMessage) {
+        Transfer copy = entry.transfer.frozenCopy();
+        queue(listener -> listener.onStatusChanged(copy));
+        if (errorMessage != null) {
+            queue(listener -> listener.onError(copy, errorMessage));
+        }
+        entry.peer.ended(copy.getStatus(), closed);
+        // Removed last: close() waits for registered transfers before it stops the events.
+        transfers.remove(copy.getId(), entry);
     }
 
     private TransferException failed(Entry entry, String message, Exception cause) {
-        finished(entry);
-        Transfer copy = entry.transfer.frozenCopy();
-        queue(listener -> listener.onError(copy, message));
+        end(entry, message);
         return new TransferException(message, cause);
     }
 
