@@ -121,6 +121,41 @@ class KeyPairManagerTest {
             Files.writeString(file, content, StandardCharsets.UTF_8);
             assertThrows(CryptoException.class, () -> manager.loadPublicKey(file));
         }
+        Files.write(file, new byte[] {(byte) 0xc3, 0x28}); // Invalid UTF-8 sequence.
+        CryptoException malformedUtf8 = assertThrows(CryptoException.class,
+                () -> manager.loadPublicKey(file));
+        assertInstanceOf(java.nio.charset.CharacterCodingException.class, malformedUtf8.getCause());
+    }
+
+    @Test
+    void acceptsPublicKeyFileAtSizeLimit(@TempDir Path directory) throws Exception {
+        KeyPairManager manager = new KeyPairManager();
+        String key = manager.exportPublicKey(identity.getPublic());
+        String content = "#" + "x".repeat(16 * 1024 - key.length() - 2) + "\n" + key;
+        Path file = directory.resolve("boundary.pub");
+        Files.writeString(file, content, StandardCharsets.UTF_8);
+        assertEquals(16 * 1024, Files.size(file));
+        assertArrayEquals(identity.getPublic().getEncoded(),
+                manager.loadPublicKey(file).getEncoded());
+    }
+
+    @Test
+    void rejectsOversizedPublicKeyFileAndText(@TempDir Path directory) throws Exception {
+        KeyPairManager manager = new KeyPairManager();
+        String key = manager.exportPublicKey(identity.getPublic());
+        // Otherwise valid input, including a real key, exceeds the file limit by one byte.
+        String content = "#" + "x".repeat(16 * 1024 - key.length() - 1) + "\n" + key;
+        Path file = directory.resolve("oversized.pub");
+        Files.writeString(file, content, StandardCharsets.UTF_8);
+        assertEquals(16 * 1024 + 1, Files.size(file));
+        CryptoException fileFailure = assertThrows(CryptoException.class,
+                () -> manager.loadPublicKey(file));
+        assertInstanceOf(IOException.class, fileFailure.getCause());
+        assertEquals(content, Files.readString(file));
+
+        CryptoException textFailure = assertThrows(CryptoException.class,
+                () -> manager.importPublicKey("A".repeat(16 * 1024 + 1)));
+        assertEquals("Public key text exceeds the 16 KiB limit.", textFailure.getMessage());
     }
 
     @Test

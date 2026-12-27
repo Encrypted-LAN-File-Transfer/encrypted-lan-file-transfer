@@ -64,6 +64,11 @@ fichier si la clé locale n'est pas exportable. L'import invalide lève
 Ces règles concernent les helpers M3 : les importeurs distincts du module de
 contacts M5 ne sont pas modifiés par ce correctif.
 
+L'import M3 limite aussi les fichiers `.pub` à **16 Kio**, commentaires et espaces
+compris, et le texte Base64 direct à 16 384 caractères. La lecture s'arrête après
+16 385 octets au maximum pour détecter un dépassement sans charger tout le fichier.
+L'UTF-8 invalide reste refusé. Cette limite locale ne modifie pas les formats réseau.
+
 ### Avant la réception
 
 - Charger l'identité locale avec `KeyPairManager.loadIdentity(path, passphrase)`.
