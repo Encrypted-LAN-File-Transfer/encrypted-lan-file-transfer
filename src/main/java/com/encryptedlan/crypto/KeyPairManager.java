@@ -39,6 +39,9 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.UserPrincipal;
 
 public final class KeyPairManager {
+    // Local import limit, including comments/whitespace; not a network frame limit.
+    private static final int MAX_PUBLIC_KEY_INPUT = 16 * 1024;
+
     public KeyPair generate() throws CryptoException {
         try {
             KeyPairGenerator generator =
@@ -70,6 +73,9 @@ public final class KeyPairManager {
     /** Rejects malformed input and keys outside the project's RSA-3072 profile. */
     public PublicKey importPublicKey(String base64) throws CryptoException {
         Objects.requireNonNull(base64, "Public key text must not be null.");
+        if (base64.length() > MAX_PUBLIC_KEY_INPUT) {
+            throw new CryptoException("Public key text exceeds the 16 KiB limit.");
+        }
         try {
             byte[] encodedKey = Base64.getDecoder().decode(base64);
             X509EncodedKeySpec specification = new X509EncodedKeySpec(encodedKey);
@@ -103,10 +109,18 @@ public final class KeyPairManager {
             throw new CryptoException("Unable to save the public key.", e);
         }
     }
+    /** Loads at most 16 KiB of strict UTF-8, including comments and whitespace. */
     public PublicKey loadPublicKey(Path source) throws CryptoException {
         Objects.requireNonNull(source, "Source must not be null.");
-        try {
-            String text = Files.readString(source, StandardCharsets.UTF_8);
+        try (InputStream input = Files.newInputStream(source)) {
+            // Reading one extra byte detects oversize files without loading the remainder.
+            // A size pre-check alone would not bound a file that grows during the read.
+            byte[] bytes = input.readNBytes(MAX_PUBLIC_KEY_INPUT + 1);
+            if (bytes.length > MAX_PUBLIC_KEY_INPUT) {
+                throw new IOException("Public key file exceeds the 16 KiB limit.");
+            }
+            String text = StandardCharsets.UTF_8.newDecoder()
+                    .decode(ByteBuffer.wrap(bytes)).toString();
             String base64 = text.lines()
                         .map(String::strip)
                         .filter(line -> !line.isEmpty() && !line.startsWith("#"))
