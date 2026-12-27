@@ -6,9 +6,11 @@ import java.nio.file.FileAlreadyExistsException;
 import java.nio.charset.StandardCharsets;
 import java.io.IOException;
 import java.security.KeyPair;
+import java.security.KeyPairGenerator;
 import java.security.interfaces.RSAPrivateKey;
 import java.security.interfaces.RSAPublicKey;
 import java.security.PublicKey;
+import java.util.Base64;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.BeforeAll;
@@ -18,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 
 class KeyPairManagerTest {
     private static KeyPair identity;
@@ -118,6 +121,47 @@ class KeyPairManagerTest {
             Files.writeString(file, content, StandardCharsets.UTF_8);
             assertThrows(CryptoException.class, () -> manager.loadPublicKey(file));
         }
+    }
+
+    @Test
+    void rejectsUnsupportedPublicKeysBeforeWritingFile(@TempDir Path directory) throws Exception {
+        KeyPairManager manager = new KeyPairManager();
+        KeyPairGenerator smallerRsa = KeyPairGenerator.getInstance("RSA");
+        smallerRsa.initialize(2048);
+        KeyPairGenerator ec = KeyPairGenerator.getInstance("EC");
+        ec.initialize(256);
+        Path destination = directory.resolve("unsupported.pub");
+
+        for (PublicKey unsupported : new PublicKey[] {
+                smallerRsa.generateKeyPair().getPublic(), ec.generateKeyPair().getPublic()}) {
+            String text = Base64.getEncoder().encodeToString(unsupported.getEncoded());
+            assertThrows(CryptoException.class, () -> manager.importPublicKey(text));
+            assertThrows(IllegalArgumentException.class, () -> manager.exportPublicKey(unsupported));
+            assertThrows(IllegalArgumentException.class,
+                    () -> manager.savePublicKey(unsupported, destination));
+            assertFalse(Files.exists(destination));
+
+            Path source = directory.resolve("unsupported-input.pub");
+            Files.writeString(source, text, StandardCharsets.UTF_8);
+            assertThrows(CryptoException.class, () -> manager.loadPublicKey(source));
+        }
+    }
+
+    @Test
+    void rejectsUnencodablePublicKeyBeforeWritingFile(@TempDir Path directory) {
+        RSAPublicKey original = (RSAPublicKey) identity.getPublic();
+        RSAPublicKey unencodable = new RSAPublicKey() {
+            @Override public java.math.BigInteger getModulus() { return original.getModulus(); }
+            @Override public java.math.BigInteger getPublicExponent() { return original.getPublicExponent(); }
+            @Override public String getAlgorithm() { return "RSA"; }
+            @Override public String getFormat() { return null; }
+            @Override public byte[] getEncoded() { return null; }
+        };
+        KeyPairManager manager = new KeyPairManager();
+        Path file = directory.resolve("unencodable.pub");
+        assertThrows(IllegalArgumentException.class, () -> manager.exportPublicKey(unencodable));
+        assertThrows(IllegalArgumentException.class, () -> manager.savePublicKey(unencodable, file));
+        assertFalse(Files.exists(file));
     }
 
 }

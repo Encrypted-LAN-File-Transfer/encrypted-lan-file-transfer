@@ -54,6 +54,14 @@ le contrat. #64/#65 restent des PR d'intégration distinctes et en brouillon.
 La façade de chunks reste celle de Norhane : `CryptoService` / `CryptoServiceImpl`.
 Les helpers M3 ne créent ni deuxième gestionnaire de sessions ni lecteur réseau.
 
+Les méthodes publiques d'import/export de `KeyPairManager` appliquent aussi le
+profil RSA-3072. Une clé RSA d'une autre taille ou d'un autre algorithme est
+refusée. L'export exige un encodage X.509 disponible et échoue avant de créer le
+fichier si la clé locale n'est pas exportable. L'import invalide lève
+`CryptoException` ; une clé locale inadaptée à l'export lève `IllegalArgumentException`.
+Ces règles concernent les helpers M3 : les importeurs distincts du module de
+contacts M5 ne sont pas modifiés par ce correctif.
+
 ### Avant la réception
 
 - Charger l'identité locale avec `KeyPairManager.loadIdentity(path, passphrase)`.
