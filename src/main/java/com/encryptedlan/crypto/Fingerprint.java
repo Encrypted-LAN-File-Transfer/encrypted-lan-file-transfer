@@ -14,11 +14,15 @@ public final class Fingerprint {
     private Fingerprint() {
         
 }
+/** Fails explicitly if the provider cannot supply bytes to fingerprint. */
 public static String of(PublicKey key) throws CryptoException {
     Objects.requireNonNull(key, "Public key must not be null.");
 
     try {
         byte[] encodedKey = key.getEncoded();
+        if (encodedKey == null || encodedKey.length == 0) {
+            throw new CryptoException("Public key has no encoded representation.");
+        }
         byte[] hash = MessageDigest.getInstance("SHA-256")
                 .digest(encodedKey);
 
