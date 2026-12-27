@@ -13,7 +13,7 @@
 TCP socket (M1 NetworkService / PeerConnection)
   -> framing (M2 MessageCodec: TYPE | LENGTH | PAYLOAD)
   -> application payload codec (M2/M7: NOT IMPLEMENTED)
-  -> TransferService orchestration (M7: NOT IMPLEMENTED)
+  -> TransferService orchestration (M7: local reception in TransferServiceImpl, network in #64 and #65)
   -> Crypto/session + safe file receiver + persistence (integration pending)
 ```
 
@@ -99,19 +99,19 @@ All fields are in the exact listed order, with **no padding, trailing optional f
 - `chunkData`: exact bytes in this message; size and sequencing must be validated against offered chunk size, file size and the chosen encryption format.
 - File progress counts **plaintext file bytes**, not ciphertext tags, headers or resends (**PROPOSED**, not currently enforced in `Transfer`).
 
-## 6. Proposed business payloads — DRAFT, NOT IMPLEMENTED
+## 6. Business payloads — AGREED, CODECS NOT IMPLEMENTED
 
-This table is a **candidate specification** based on the M2/M7 team messages; its fields are not implemented or approved.
+M2 and M7 agreed on these fields in #63. The payload codecs are not implemented yet.
 
 | Type | Fields in wire order | Minimum bytes before variable fields | Validation / outstanding issue |
 |---|---|---:|---|
-| `TRANSFER_OFFER` | `UUID transferId`, `utf8 fileName`, `int64 fileSize`, `int32 chunkSize` | 32 + name bytes | Verify fileName, fileSize and chunkSize; SHA-256 field **OPEN**, not included yet |
+| `TRANSFER_OFFER` | `UUID transferId`, `utf8 fileName`, `int64 fileSize`, `int32 chunkSize`, then the signed fields of the #39 contract | 877 + name bytes | Verify fileName, fileSize and chunkSize (65,536). Signed format agreed in #63. No whole-file SHA-256 in v1. |
 | `TRANSFER_ACCEPT` | `UUID transferId` | 16 | Exactly 16 bytes; only for existing pending offer |
-| `TRANSFER_REJECT` | `UUID transferId`, `int32 reasonCode` | 20 | Code registry **OPEN** |
-| `FILE_CHUNK` | `UUID transferId`, `int32 chunkIndex`, remaining bytes of encrypted chunk | 20 | M2/M7 agreed on this envelope in #37, including a zero-based index and the 1 MiB limit for the whole payload. The authenticated session and encrypted chunk representation remain open with Crypto. |
+| `TRANSFER_REJECT` | `UUID transferId`, `int32 reasonCode` | 20 | Agreed in #63: 1 refused by the user, 2 invalid offer |
+| `FILE_CHUNK` | `UUID transferId`, `int32 chunkIndex`, remaining bytes of encrypted chunk | 20 | M2/M7 agreed on this envelope in #37, including a zero-based index and the 1 MiB limit for the whole payload. The encrypted chunk is the ciphertext followed by the 16-byte GCM tag (#39). |
 | `TRANSFER_COMPLETE` | `UUID transferId` | 16 | Means sender finished sending, **not** proof of receiver success |
-| `TRANSFER_ACK` | **OPEN — authenticated final acknowledgement** | TBD | #37 records one final ACK after publication. The UUID-only proposal requires reconciliation with the authentication requirement discussed in #39. |
-| `TRANSFER_ERROR` | `UUID transferId`, `int32 errorCode`, `utf8 message` | 24 + message bytes | Code registry, max message bytes, disclosure/privacy **OPEN** |
+| `TRANSFER_ACK` | `UUID transferId`, `int64 totalChunkCount`, 16-byte GCM tag | 40 | Exactly 40 bytes, sent once after publication. Agreed in #63 with the #39 contract. |
+| `TRANSFER_ERROR` | `UUID transferId`, `int32 errorCode`, `utf8 message` | 24 + message bytes | Agreed in #63: 1 cancelled, 2 invalid message, 3 decryption failure, 4 file error. The message has 0 to 1,024 UTF-8 bytes. |
 
 For a `utf8` field, a zero-byte string is permitted by the primitive encoding but **invalid for `fileName`**. UTF-8 payload length checking must happen **before allocating an attacker-controlled byte array**. Apply an explicit limit (255 bytes for fileName; separate proposed upper bound for error text, pending approval).
 
@@ -123,9 +123,9 @@ With an unencrypted `FILE_CHUNK` of 64 KiB of file bytes: `16 (UUID) + 4 (chunkI
 
 A zero-length file is valid in `Transfer`. It has no data chunks. Specify whether it is completed by `TRANSFER_COMPLETE` then final `TRANSFER_ACK`, with a verified empty-file digest if hashes are adopted; never require `addBytes(0)` because the method intentionally rejects nonpositive updates.
 
-## 7. ACK and completion semantics — OPEN
+## 7. ACK and completion semantics — AGREED for v1
 
-M2 and M7 agreed in #37 to send a single ACK after the receiver has validated and published the file. Before implementing the wire format, resolve the authenticated ACK representation with Crypto as discussed in #39. The sender needs authenticated confirmation before entering `COMPLETED`. Define how reject, cancel, error, delayed or duplicate messages, disconnects, timeouts, and retries affect the final acknowledgement.
+M2 and M7 agreed in #37 to send a single ACK after the receiver has validated and published the file. In #63 the team agreed on the authenticated 40-byte ACK of #39. The sender enters `COMPLETED` only after it has verified this ACK. If the connection closes first, or after 1 minute without progress, the sender enters `FAILED` and the receiver keeps the published file. There is no resume in v1: a new attempt uses a new UUID and a new AES key.
 
 ## 8. SHA-256 and encryption integration — OPEN / SECURITY BLOCKER
 
@@ -158,12 +158,12 @@ For each message type, test exact byte encoding, decoding, rejected truncation, 
 |---|---|---|
 | Fixed 16-byte UUID and big-endian numeric business fields | M2 + M7 | Proposed |
 | Standard UTF-8 int32 length + bytes, strict decoder | M2 + M7 | Proposed |
-| Offer, accept, reject, chunk, complete, error field order (§6) | M2 + M7 | Proposed |
+| Offer, accept, reject, chunk, complete, error field order (§6) | M2 + M7 | Agreed in #63 |
 | 64 KiB plaintext chunk target and maximum permissible file/chunk count | M2 + M7 | Proposed / open limits |
-| Final ACK after publication | M2 + M7 + Crypto | Timing agreed in #37. Authentication and wire representation open in #39. |
-| Numeric `reasonCode` / `errorCode` registry and message length | M2 + M7 | **Open** |
-| File SHA-256 inclusion and authentication | Crypto + M7 | **Open** |
-| AES-GCM session establishment, nonce/AAD and ciphertext payload | Crypto + M2 + M7 | **Open (security blocker)** |
+| Final ACK after publication | M2 + M7 + Crypto | Timing agreed in #37, authenticated 40-byte format agreed in #63. |
+| Numeric `reasonCode` / `errorCode` registry and message length | M2 + M7 | Agreed in #63 |
+| File SHA-256 inclusion and authentication | Crypto + M7 | Not included in v1 (#63) |
+| AES-GCM session establishment, nonce/AAD and ciphertext payload | Crypto + M2 + M7 | Agreed in #63, implementation in review in #39 |
 | `contactId` API type and `startedAt` semantics | M5 + M7 + UI | Proposed / existing mismatch |
 | Wire compatibility/versioning and interoperability fixtures | All | **Open** |
 
