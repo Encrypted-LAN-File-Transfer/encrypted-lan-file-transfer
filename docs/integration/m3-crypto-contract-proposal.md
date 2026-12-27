@@ -16,8 +16,9 @@ The implementation is in `com.encryptedlan.transfer.protocol`, merged into
 - [M4: formats and Crypto parameters](https://github.com/Encrypted-LAN-File-Transfer/encrypted-lan-file-transfer/issues/63#issuecomment-8122570422).
 
 Approval of these bytes does not mean the full application is wired. M7's
-network integration is in draft PRs #64/#65; production payload codecs and the
-partial-frame timeout correction remain M2 work. No M2/M4/M7 implementation is
+network integration is in draft PRs #64/#65. M2 has implemented its production
+payload codec and partial-frame correction on its branch; delivery/review and
+application integration remain pending. No M2/M4/M7 implementation is
 changed by this documentation update.
 
 ## Scope of the v1 agreement
@@ -221,6 +222,12 @@ through M2's `MessageCodec` in memory, verifies signatures/trust/freshness/repla
 unwraps the key, uses M4's shared chunk API, publishes with M7, and checks the ACK
 for empty, small and multi-chunk files. Damaged chunks never reach the writer.
 
+The [M3 integration guide](../crypto/README.md#contrôle-commun-avec-le-vrai-codec-m2)
+also records the combined M2/M3/M7 check: 96 existing tests passed with the real
+M2 payload codec injected into temporary copies of M7's network tests. A
+`docs/protocol.md` merge conflict remains explicitly unresolved. See that guide
+for pinned snapshots, the reproducible command and the limits of the check.
+
 These tests do not implement or validate real socket orchestration, UI consent,
 reconnection, durable replay storage, certificate creation or production quotas.
 `TRANSFER_ACCEPT`, `TRANSFER_REJECT`, `TRANSFER_COMPLETE` and `TRANSFER_ERROR`
@@ -233,8 +240,8 @@ not cryptographic proof and must not authorize sender success or file publicatio
 | #39 / #47 | #39 merged; retain the single shared M4 facade and original authorship |
 | #60 / #61 | Both merged into develop; local receive service is available |
 | #54 / #55 / #56 | Unicode and receive-termination fixes merged; lifecycle docs remain a separate PR |
-| #64 / #65 | Draft network receive/send adapters; M2 codecs and application wiring still pending |
-| #63 M1/M2 | M2 owns partial-frame timeout fix; do not deploy while framing can desynchronize |
+| #64 / #65 | Draft network adapters; combined test with M2 codec passes, publication/wiring still pending |
+| #63 M1/M2 | Review/merge M2's implemented payload codec and partial-frame fix; resolve protocol document conflict |
 | #57 / #58 | M7/M5/M6 finalize contact ID API and callback/thread ownership |
 | #48 / #49 | M5/M7 finalize history integration and M5 resolves README conflict |
 | #42 / #45 / #50 / #51 | Network settings and UI/history integration belong to their owners |

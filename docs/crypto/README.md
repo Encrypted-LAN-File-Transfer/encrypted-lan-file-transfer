@@ -141,8 +141,50 @@ Le 27 décembre 2026, les tests existants `IncomingConnectionHandlerTest` et
 [`667121e`](https://github.com/Encrypted-LAN-File-Transfer/encrypted-lan-file-transfer/commit/667121e3aedf6fcbee2e22cbe1b0dd998ee176d4)
 de #65, dans une copie isolée : **48 tests réussis, aucun échec, erreur ou test ignoré**.
 Ils utilisent de vraies connexions locales avec les classes M3/M4 et les
-adaptateurs M7 de #64/#65. Le codec de payload des tests reste provisoire : ce
-résultat ne valide ni le futur codec M2, ni le wiring de l'application JavaFX.
+adaptateurs M7 de #64/#65. Sur ce snapshot, le codec de payload était provisoire :
+ce résultat seul ne validait pas le codec M2 ni le wiring de l'application JavaFX.
+
+### Contrôle commun avec le vrai codec M2
+
+Le banc [check_m2_m3_m7.py](../../tools/integration/check_m2_m3_m7.py) assemble les
+snapshots Git **committés**, dans un dossier temporaire. Il ne change ni la branche
+courante ni les sources des autres membres dans le dépôt. Prérequis : Python 3,
+Git, JDK 21 et Maven disponibles dans le terminal.
+
+```powershell
+git fetch origin
+python tools/integration/check_m2_m3_m7.py
+```
+
+Le banc s'arrête si les branches sont en conflit. Pour vérifier uniquement le code
+en laissant les conflits sous `docs/` explicitement non résolus :
+
+```powershell
+python tools/integration/check_m2_m3_m7.py --allow-doc-conflicts
+```
+
+Il remplace le codec provisoire par `TransferPayloadCodec` dans les **copies** des
+deux suites réseau M7. Les helpers servant à fabriquer des messages bruts de test
+sont conservés. Il applique les changements Java M3 seulement si cela n'écrase
+aucune modification différente de M2/M7. Les documents M3 ne sont pas superposés
+dans cette copie de test. Les références peuvent être fixées avec `--m2-ref`,
+`--m3-ref` et `--m7-ref` ; les changements locaux non committés ne sont pas testés.
+
+Résultat du 27 décembre 2026 : **96 tests, aucun échec, erreur ou test ignoré**,
+dont 50 cas réseau M7 avec le vrai codec M2, pour ces snapshots :
+
+| Module | Commit vérifié |
+| --- | --- |
+| M2 | `263b57f63714a5d21ed5912f1b9d541be9562c3a` |
+| M3 | `193df164bf4fdab22a6c01b0c6b4bf30dde1438b` |
+| M7 | `fefb9d35c798d418aafbd48623172b19e8247821` |
+
+Le rapport du dernier test terminé se trouve dans
+`target/integration/m2-m3-m7-review.json` : commits, adaptations temporaires,
+résultats et conflits restants. Pour ce passage, `merge_ready` vaut **false** à
+cause du conflit `docs/protocol.md`. Un succès Maven ne signifie donc pas que les
+branches sont prêtes à fusionner. Ce banc ne valide pas le wiring JavaFX, la
+persistance réelle des contacts/historiques ni un transfert entre deux ordinateurs.
 
 ## 5. Revue M3 et points restant à coordonner
 
@@ -162,15 +204,16 @@ résultat ne valide ni le futur codec M2, ni le wiring de l'application JavaFX.
   deux clés AES de test avec `System.out.println`. Retirer ces deux affichages
   avec leur propriétaire ; ils ne sont pas nécessaires aux assertions. Les
   classes M4 n'ont pas été modifiées pendant cet audit.
-- **M2/M4/M7, #59/#63** : formats Crypto et cycle de vie v1 approuvés. Restent les
-  codecs de production, les lectures partielles avec échéance métier, les règles
-  des autres contrôles et les quotas. La v1 accepte un cache anti-rejeu non
+- **M2/M4/M7, #59/#63** : formats Crypto et cycle de vie v1 approuvés. Les codecs M2
+  et la réception partielle sont codés sur leur branche ; le contrôle combiné
+  ci-dessus passe. Restent leur livraison/fusion, les conflits documentaires, le
+  raccordement des délais métier et les quotas. La v1 accepte un cache anti-rejeu non
   persistant et n'ajoute pas de hash du fichier complet.
 - **M5/M6** : fournir la création initiale du certificat/PKCS12, les chemins et
   l'écran de passphrase. `saveIdentity` exige un certificat X.509 correspondant
   et ne le fabrique pas. Aucun mot de passe ne doit figurer dans les logs.
-- **M7** : les adaptateurs réseau de #64/#65 sont codés et les 48 tests ciblés
-  ci-dessus passent. Leur fusion, le codec M2, le wiring et un essai avec deux
+- **M7** : les adaptateurs réseau de #64/#65 sont codés et le contrôle avec le
+  vrai codec M2 ci-dessus passe. Leur fusion, le wiring et un essai avec deux
   instances de l'application restent à terminer avec les propriétaires.
 
 Ne pas journaliser de clés, passphrases ou données de fichier. Les valeurs de
