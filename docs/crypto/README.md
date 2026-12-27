@@ -175,6 +175,16 @@ en laissant les conflits sous `docs/` explicitement non résolus :
 python tools/integration/check_m2_m3_m7.py --allow-doc-conflicts
 ```
 
+La référence M7 par défaut est désormais `origin/develop`, qui contient
+`TransferRuntime` et les tests d'historique fusionnés. Le nouveau test
+`IdentityRuntimeIntegrationTest` y vérifie le parcours avec deux identités
+créées puis rechargées depuis leur PKCS12, deux clés `.pub` exportées/importées,
+les contacts SQLite, le transfert sur sockets locales et les deux historiques.
+Il simule la comparaison fiable des empreintes ; il ne valide ni l'interface
+JavaFX ni une comparaison d'identité réellement effectuée par un utilisateur.
+Les anciennes références restent sélectionnables, mais doivent contenir les
+classes nécessaires aux tests M3 choisis.
+
 Pour les anciennes suites, il remplace le codec provisoire par `TransferPayloadCodec`
 dans les **copies** des tests réseau M7. Si elles utilisent déjà le vrai codec,
 elles restent inchangées ; ce mode est enregistré comme `already-production`.
@@ -213,6 +223,11 @@ et l'envoi M7 ainsi que les tests de persistance SQLite. Elle ne remplace pas
 l'essai de l'application JavaFX entre deux ordinateurs.
 
 ## 5. Revue M3 et points restant à coordonner
+
+La [procédure sur deux ordinateurs](../testing/m3-two-computer-check.md) décrit
+le parcours d'acceptation et les preuves à relever après les corrections UI de
+#72. Elle est préparée, pas déclarée réussie : les vérifications automatisées
+actuelles utilisent des sockets locales sur une seule machine.
 
 - Les opérations RSA, `Cipher`, `Signature` et `KeyStore` créent leurs objets
   localement. Les états mutables du rejeu et de l'ACK sont synchronisés ; cela

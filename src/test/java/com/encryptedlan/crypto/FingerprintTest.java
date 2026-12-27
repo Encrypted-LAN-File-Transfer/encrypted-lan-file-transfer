@@ -12,6 +12,20 @@ import java.nio.charset.StandardCharsets;
 
 public class FingerprintTest {
     @Test
+    void rejectsMissingOrEmptyPublicKeyEncoding() {
+        for (byte[] encoding : new byte[][] {null, new byte[0]}) {
+            PublicKey key = new PublicKey() {
+                @Override public String getAlgorithm() { return "RSA"; }
+                @Override public String getFormat() { return "X.509"; }
+                @Override public byte[] getEncoded() { return encoding; }
+            };
+            CryptoException failure = assertThrows(CryptoException.class,
+                    () -> Fingerprint.of(key));
+            assertEquals("Public key has no encoded representation.", failure.getMessage());
+        }
+    }
+
+    @Test
     void rejectsNullPublicKey() {
         assertThrows(
                 NullPointerException.class,
